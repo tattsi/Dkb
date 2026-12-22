@@ -1,0 +1,295 @@
+name: Build Donkey Kong Bananza (Torrent -> iOS IPA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: "Движок сборки"
+        required: true
+        default: "nx2apple"
+        type: choice
+        options:
+          - nx2apple
+          - nxnative
+      magnet_url:
+        description: "Доп. magnet-ссылка (необязательно, если .torrent уже в папке torrents/)"
+        required: false
+        default: ""
+        type: string
+      lang_code:
+        description: "Язык игры (DM_LANG)"
+        required: false
+        default: "ru"
+        type: string
+      slim_ipa:
+        description: "Вытащить RomFS.img из IPA (чтобы IPA весил мало и ставился без ошибок)"
+        required: false
+        default: true
+        type: boolean
+      upload_romfs:
+        description: "Загрузить новый RomFS.img в Release частями (включи, если обновлял патч игры)"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repo (with torrents/)
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 27.2 & free disk space
+        run: |
+          if [ -d "/Applications/Xcode_27.2.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app
+          fi
+          ACTIVE_XCODE=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$(xcode-select -p | sed 's|/Contents/Developer||')")
+          echo "Active Xcode: $ACTIVE_XCODE"
+          xcodebuild -version
+
+          # Чистим лишнее на раннере (нужно ~30-40 ГБ свободного места)
+          xcrun simctl delete all || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* || true
+          sudo rm -rf "$ANDROID_HOME" /usr/local/share/dotnet || true
+          for app in /Applications/Xcode*.app; do
+            REAL_APP=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$app")
+            if [ "$REAL_APP" != "$ACTIVE_XCODE" ]; then
+              sudo rm -rf "$app" || true
+            fi
+          done
+          df -h
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install tools & MetalToolchain
+        run: |
+          xcodebuild -downloadComponent MetalToolchain
+          brew install aria2 p7zip xcodegen zstd glslang spirv-cross
+          python3 -m pip install --upgrade pip
+          python3 -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic backports.zstd
+
+      - name: Download game & update from torrents/
+        env:
+          MAGNET_URL: ${{ inputs.magnet_url }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl"
+          FOUND=0
+
+          shopt -s nullglob
+          for tf in torrents/*.torrent *.torrent; do
+            FOUND=1
+            echo "=== Downloading torrent: $tf ==="
+            aria2c --dir="$RUNNER_TEMP/dl" \
+              --seed-time=0 \
+              --bt-stop-timeout=300 \
+              --enable-dht=true \
+              --bt-enable-lpd=false \
+              --file-allocation=none \
+              --max-overall-upload-limit=10K \
+              --summary-interval=30 \
+              "$tf"
+          done
+
+          if [ -n "$MAGNET_URL" ]; then
+            FOUND=1
+            echo "=== Downloading magnet link ==="
+            aria2c --dir="$RUNNER_TEMP/dl" \
+              --seed-time=0 \
+              --bt-stop-timeout=300 \
+              --enable-dht=true \
+              --bt-enable-lpd=false \
+              --file-allocation=none \
+              --max-overall-upload-limit=10K \
+              --summary-interval=30 \
+              "$MAGNET_URL"
+          fi
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "ERROR: Не найдено ни одного .torrent файла в папке torrents/ и не передан magnet_url"
+            exit 1
+          fi
+
+          # Распаковываем архивы, если торрент был запакован в zip/7z/rar, и сразу удаляем архив
+          find "$RUNNER_TEMP/dl" -type f \( -iname "*.zip" -o -iname "*.7z" -o -iname "*.rar" \) | while read -r arc; do
+            echo "=== Extracting archive: $arc ==="
+            7z x -y -o"${arc}_extracted" "$arc"
+            rm -f "$arc"
+          done
+
+          find "$RUNNER_TEMP/dl" -maxdepth 4
+          df -h
+
+      - name: Prepare Switch 2 game layout for builder
+        run: |
+          python3 - << 'PY'
+          import os, pathlib, sys
+
+          dl = pathlib.Path(os.environ["RUNNER_TEMP"]) / "dl"
+          layout = pathlib.Path(os.environ["RUNNER_TEMP"]) / "game_layout"
+          layout.mkdir(parents=True, exist_ok=True)
+          gh_env = pathlib.Path(os.environ["GITHUB_ENV"])
+
+          def set_target(p):
+              print("GAME_TARGET ->", p)
+              with gh_env.open("a") as f:
+                  f.write(f"GAME_TARGET={p}\n")
+
+          # 1. Ищем готовые .nup файлы
+          nups = sorted(dl.rglob("*.nup"), key=lambda p: p.stat().st_size, reverse=True)
+          if len(nups) == 1:
+              set_target(nups[0])
+              sys.exit(0)
+          elif len(nups) > 1:
+              nup_dir = layout / "nups"
+              nup_dir.mkdir(exist_ok=True)
+              for n in nups:
+                  (nup_dir / n.name).symlink_to(n)
+              set_target(nup_dir)
+              sys.exit(0)
+
+          # 2. Ищем готовую структуру с base/ и updates/
+          for d in [dl] + [p for p in dl.rglob("*") if p.is_dir()]:
+              if (d / "updates").is_dir() or ((d / "base").is_dir() and (d / "base" / "exefs").is_dir()):
+                  set_target(d)
+                  sys.exit(0)
+
+          # 3. Раскладываем отдельные папки дампа (exefs/romfs) по симлинкам без расхода диска
+          dump_dirs = []
+          for p in dl.rglob("romfs"):
+              if p.is_dir():
+                  parent = p.parent
+                  if parent not in dump_dirs:
+                      dump_dirs.append(parent)
+
+          if not dump_dirs:
+              print("ERROR: Не найдены ни .nup, ни папки с romfs/exefs. Проверь список файлов выше.")
+              sys.exit(1)
+
+          for d in dump_dirs:
+              low = str(d).lower()
+              has_exefs = (d / "exefs").is_dir()
+              if any(k in low for k in ("040074a01bf13001", "dlc", "emerald", "aoc")) or not has_exefs:
+                  dst = layout / "dlc" / "040074a01bf13001"
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  if not dst.exists():
+                      dst.symlink_to(d)
+              elif any(k in low for k in ("458752", "upd", "update", "3.2", "320", "patch")):
+                  dst = layout / "updates" / "458752"
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  if not dst.exists():
+                      dst.symlink_to(d)
+              else:
+                  dst = layout / "base"
+                  if not dst.exists():
+                      dst.symlink_to(d)
+
+          # Если скачался только один дамп с exefs+romfs (например, полный пропатченный дамп)
+          if not (layout / "base").exists() and not (layout / "updates").exists() and len(dump_dirs) == 1:
+              set_target(dump_dirs[0])
+          else:
+              set_target(layout)
+          PY
+          find "$RUNNER_TEMP/game_layout" -maxdepth 3 -ls || true
+
+      - name: Clone engine (${{ inputs.engine }})
+        env:
+          ENGINE: ${{ inputs.engine }}
+        run: |
+          if [ "$ENGINE" = "nx2apple" ]; then
+            git clone --depth 1 https://github.com/LNPANDY/NX2Apple.git src_engine
+            cd src_engine
+            python3 tools/engine.py sync
+            echo "ENGINE_DIR=$PWD/engine" >> "$GITHUB_ENV"
+            echo "BUILD_TAG=nx2apple-$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          else
+            git clone --depth 1 https://github.com/seedds/nxnative.git src_engine
+            cd src_engine
+            echo "ENGINE_DIR=$PWD" >> "$GITHUB_ENV"
+            echo "BUILD_TAG=nxnative-$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build unsigned iOS IPA
+        run: |
+          cd "$ENGINE_DIR"
+          mkdir -p "$RUNNER_TEMP/out"
+          EXTRA_FLAGS=""
+          if python3 scripts/build_ipa_from_nsp.py --help 2>&1 | grep -q -- "--allow-other-metal"; then
+            EXTRA_FLAGS="--allow-other-metal"
+          fi
+          python3 scripts/build_ipa_from_nsp.py "$GAME_TARGET" \
+            -o "$RUNNER_TEMP/out/DonkeyKongBananza.ipa" \
+            $EXTRA_FLAGS
+          ls -lh "$RUNNER_TEMP/out"
+
+      - name: Inject language, thermal config & package release
+        env:
+          LANG_CODE: ${{ inputs.lang_code }}
+          SLIM_IPA: ${{ inputs.slim_ipa }}
+          UPLOAD_ROMFS: ${{ inputs.upload_romfs }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/repack" "$RUNNER_TEMP/release"
+          unzip -q "$RUNNER_TEMP/out/DonkeyKongBananza.ipa" -d "$RUNNER_TEMP/repack"
+          rm -f "$RUNNER_TEMP/out/DonkeyKongBananza.ipa"
+
+          APP_DIR=$(find "$RUNNER_TEMP/repack/Payload" -maxdepth 1 -name "*.app" | head -n 1)
+
+          # Зашиваем env.txt + локаль iOS
+          printf "DM_THERMAL_CAP=0\nDM_LANG=%s\n" "$LANG_CODE" > "$APP_DIR/env.txt"
+          mkdir -p "$APP_DIR/${LANG_CODE}.lproj"
+          python3 - "$APP_DIR/Info.plist" "$LANG_CODE" << 'PY'
+          import plistlib, sys
+          p, lang = sys.argv[1], sys.argv[2]
+          with open(p, "rb") as f:
+              pl = plistlib.load(f)
+          pl["CFBundleDevelopmentRegion"] = lang
+          locs = list(pl.get("CFBundleLocalizations", []))
+          if lang not in locs:
+              locs.insert(0, lang)
+          pl["CFBundleLocalizations"] = locs
+          with open(p, "wb") as f:
+              plistlib.dump(pl, f)
+          PY
+
+          if [ "$SLIM_IPA" = "true" ]; then
+            ROMFS_FILE=$(find "$APP_DIR" -iname "romfs.img" | head -n 1 || true)
+            if [ -n "$ROMFS_FILE" ]; then
+              if [ "$UPLOAD_ROMFS" = "true" ]; then
+                mv "$ROMFS_FILE" "$RUNNER_TEMP/release/RomFS.img"
+              else
+                rm -f "$ROMFS_FILE"
+              fi
+            fi
+            rm -rf "$APP_DIR/romfs"
+          fi
+
+          cd "$RUNNER_TEMP/repack"
+          OUT_IPA="$RUNNER_TEMP/release/DonkeyKongBananza_${BUILD_TAG}_${LANG_CODE}.ipa"
+          zip -qry -0 "$OUT_IPA" Payload
+          rm -rf "$RUNNER_TEMP/repack"
+
+          # Режем файлы > 1.9 ГБ на части под лимит GitHub Releases (2 ГБ на файл)
+          for f in "$RUNNER_TEMP/release"/*; do
+            SIZE=$(stat -f%z "$f")
+            if [ "$SIZE" -gt 1990000000 ]; then
+              split -b 1900m "$f" "${f}.part_"
+              rm -f "$f"
+            fi
+          done
+          ls -lh "$RUNNER_TEMP/release"
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="dkb-${BUILD_TAG}-$(date +%Y%m%d-%H%M)"
+          gh release create "$TAG" "$RUNNER_TEMP/release"/* \
+            --title "DK Bananza iOS (${BUILD_TAG}, ${LANG_CODE})" \
+            --notes "Built via ${BUILD_TAG} with DM_LANG=${{ inputs.lang_code }} and DM_THERMAL_CAP=0."
