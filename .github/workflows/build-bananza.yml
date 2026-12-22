@@ -1,33 +1,25 @@
-name: Build Donkey Kong Bananza (Torrent -> iOS IPA)
+name: Build Donkey Kong Bananza (seedds/nxnative)
 
 on:
   workflow_dispatch:
     inputs:
-      engine:
-        description: "Движок сборки"
-        required: true
-        default: "nx2apple"
-        type: choice
-        options:
-          - nx2apple
-          - nxnative
-      magnet_url:
-        description: "Доп. magnet-ссылка (необязательно, если .torrent уже в папке torrents/)"
-        required: false
-        default: ""
-        type: string
       lang_code:
         description: "Язык игры (DM_LANG)"
         required: false
         default: "ru"
         type: string
-      slim_ipa:
-        description: "Вытащить RomFS.img из IPA (чтобы IPA весил мало и ставился без ошибок)"
+      extra_env:
+        description: "Доп. строки для env.txt через ; (например: DM_VSYNC_HZ=60;DM_FRAMEGEN=1)"
         required: false
-        default: true
-        type: boolean
+        default: ""
+        type: string
+      magnet_url:
+        description: "Доп. magnet-ссылка (если не клал .torrent в torrents/)"
+        required: false
+        default: ""
+        type: string
       upload_romfs:
-        description: "Загрузить новый RomFS.img в Release частями (включи, если обновлял патч игры)"
+        description: "Выгрузить новый RomFS.img в Release частями (выключи, если уже есть совместимый RomFS.img v458752)"
         required: false
         default: true
         type: boolean
@@ -52,7 +44,7 @@ jobs:
           echo "Active Xcode: $ACTIVE_XCODE"
           xcodebuild -version
 
-          # Чистим лишнее на раннере (нужно ~30-40 ГБ свободного места)
+          # Чистим раннер перед скачиванием и компиляцией шейдеров
           xcrun simctl delete all || true
           sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* || true
           sudo rm -rf "$ANDROID_HOME" /usr/local/share/dotnet || true
@@ -69,10 +61,10 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install tools & MetalToolchain
+      - name: Install nxnative deps & MetalToolchain
         run: |
           xcodebuild -downloadComponent MetalToolchain
-          brew install aria2 p7zip xcodegen zstd glslang spirv-cross
+          brew install aria2 p7zip xcodegen zstd glslang
           python3 -m pip install --upgrade pip
           python3 -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic backports.zstd
 
@@ -113,11 +105,11 @@ jobs:
           fi
 
           if [ "$FOUND" -eq 0 ]; then
-            echo "ERROR: Не найдено ни одного .torrent файла в папке torrents/ и не передан magnet_url"
+            echo "ERROR: Нет .torrent в папке torrents/ и не указан magnet_url"
             exit 1
           fi
 
-          # Распаковываем архивы, если торрент был запакован в zip/7z/rar, и сразу удаляем архив
+          # Если раздача внутри архива — распаковываем и сразу удаляем архив
           find "$RUNNER_TEMP/dl" -type f \( -iname "*.zip" -o -iname "*.7z" -o -iname "*.rar" \) | while read -r arc; do
             echo "=== Extracting archive: $arc ==="
             7z x -y -o"${arc}_extracted" "$arc"
@@ -127,7 +119,7 @@ jobs:
           find "$RUNNER_TEMP/dl" -maxdepth 4
           df -h
 
-      - name: Prepare Switch 2 game layout for builder
+      - name: Prepare Switch 2 layout for nxnative
         run: |
           python3 - << 'PY'
           import os, pathlib, sys
@@ -142,7 +134,7 @@ jobs:
               with gh_env.open("a") as f:
                   f.write(f"GAME_TARGET={p}\n")
 
-          # 1. Ищем готовые .nup файлы
+          # 1. Один или несколько .nup
           nups = sorted(dl.rglob("*.nup"), key=lambda p: p.stat().st_size, reverse=True)
           if len(nups) == 1:
               set_target(nups[0])
@@ -155,22 +147,20 @@ jobs:
               set_target(nup_dir)
               sys.exit(0)
 
-          # 2. Ищем готовую структуру с base/ и updates/
+          # 2. Уже готовая раскладка base/ + updates/
           for d in [dl] + [p for p in dl.rglob("*") if p.is_dir()]:
               if (d / "updates").is_dir() or ((d / "base").is_dir() and (d / "base" / "exefs").is_dir()):
                   set_target(d)
                   sys.exit(0)
 
-          # 3. Раскладываем отдельные папки дампа (exefs/romfs) по симлинкам без расхода диска
+          # 3. Разложенные папки дампа (exefs/romfs) -> собираем симлинками
           dump_dirs = []
           for p in dl.rglob("romfs"):
-              if p.is_dir():
-                  parent = p.parent
-                  if parent not in dump_dirs:
-                      dump_dirs.append(parent)
+              if p.is_dir() and p.parent not in dump_dirs:
+                  dump_dirs.append(p.parent)
 
           if not dump_dirs:
-              print("ERROR: Не найдены ни .nup, ни папки с romfs/exefs. Проверь список файлов выше.")
+              print("ERROR: Не найдены ни .nup, ни папки с romfs/exefs.")
               sys.exit(1)
 
           for d in dump_dirs:
@@ -191,7 +181,6 @@ jobs:
                   if not dst.exists():
                       dst.symlink_to(d)
 
-          # Если скачался только один дамп с exefs+romfs (например, полный пропатченный дамп)
           if not (layout / "base").exists() and not (layout / "updates").exists() and len(dump_dirs) == 1:
               set_target(dump_dirs[0])
           else:
@@ -199,40 +188,32 @@ jobs:
           PY
           find "$RUNNER_TEMP/game_layout" -maxdepth 3 -ls || true
 
-      - name: Clone engine (${{ inputs.engine }})
-        env:
-          ENGINE: ${{ inputs.engine }}
+      - name: Clone seedds/nxnative (latest main)
         run: |
-          if [ "$ENGINE" = "nx2apple" ]; then
-            git clone --depth 1 https://github.com/LNPANDY/NX2Apple.git src_engine
-            cd src_engine
-            python3 tools/engine.py sync
-            echo "ENGINE_DIR=$PWD/engine" >> "$GITHUB_ENV"
-            echo "BUILD_TAG=nx2apple-$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          else
-            git clone --depth 1 https://github.com/seedds/nxnative.git src_engine
-            cd src_engine
-            echo "ENGINE_DIR=$PWD" >> "$GITHUB_ENV"
-            echo "BUILD_TAG=nxnative-$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          fi
+          git clone --depth 1 https://github.com/seedds/nxnative.git nxnative
+          cd nxnative
+          echo "NX_COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          git log -1 --oneline
 
-      - name: Build unsigned iOS IPA
+      - name: Build unsigned iOS IPA (--romfs separate)
         run: |
-          cd "$ENGINE_DIR"
+          cd nxnative
           mkdir -p "$RUNNER_TEMP/out"
           EXTRA_FLAGS=""
           if python3 scripts/build_ipa_from_nsp.py --help 2>&1 | grep -q -- "--allow-other-metal"; then
             EXTRA_FLAGS="--allow-other-metal"
           fi
           python3 scripts/build_ipa_from_nsp.py "$GAME_TARGET" \
+            --platform ios \
+            --romfs separate \
             -o "$RUNNER_TEMP/out/DonkeyKongBananza.ipa" \
             $EXTRA_FLAGS
           ls -lh "$RUNNER_TEMP/out"
 
-      - name: Inject language, thermal config & package release
+      - name: Inject env.txt, ru locale & package release
         env:
           LANG_CODE: ${{ inputs.lang_code }}
-          SLIM_IPA: ${{ inputs.slim_ipa }}
+          EXTRA_ENV: ${{ inputs.extra_env }}
           UPLOAD_ROMFS: ${{ inputs.upload_romfs }}
         run: |
           mkdir -p "$RUNNER_TEMP/repack" "$RUNNER_TEMP/release"
@@ -241,8 +222,16 @@ jobs:
 
           APP_DIR=$(find "$RUNNER_TEMP/repack/Payload" -maxdepth 1 -name "*.app" | head -n 1)
 
-          # Зашиваем env.txt + локаль iOS
-          printf "DM_THERMAL_CAP=0\nDM_LANG=%s\n" "$LANG_CODE" > "$APP_DIR/env.txt"
+          # Записываем env.txt + локаль iOS
+          {
+            echo "DM_THERMAL_CAP=0"
+            echo "DM_LANG=${LANG_CODE}"
+            if [ -n "$EXTRA_ENV" ]; then
+              echo "$EXTRA_ENV" | tr ';' '\n' | sed '/^[[:space:]]*$/d'
+            fi
+          } > "$APP_DIR/env.txt"
+          cat "$APP_DIR/env.txt"
+
           mkdir -p "$APP_DIR/${LANG_CODE}.lproj"
           python3 - "$APP_DIR/Info.plist" "$LANG_CODE" << 'PY'
           import plistlib, sys
@@ -258,24 +247,26 @@ jobs:
               plistlib.dump(pl, f)
           PY
 
-          if [ "$SLIM_IPA" = "true" ]; then
-            ROMFS_FILE=$(find "$APP_DIR" -iname "romfs.img" | head -n 1 || true)
-            if [ -n "$ROMFS_FILE" ]; then
-              if [ "$UPLOAD_ROMFS" = "true" ]; then
-                mv "$ROMFS_FILE" "$RUNNER_TEMP/release/RomFS.img"
-              else
-                rm -f "$ROMFS_FILE"
-              fi
-            fi
-            rm -rf "$APP_DIR/romfs"
-          fi
-
+          # Перепаковываем лёгкий IPA (без RomFS внутри)
           cd "$RUNNER_TEMP/repack"
-          OUT_IPA="$RUNNER_TEMP/release/DonkeyKongBananza_${BUILD_TAG}_${LANG_CODE}.ipa"
+          OUT_IPA="$RUNNER_TEMP/release/DonkeyKongBananza_nxnative_${NX_COMMIT}_${LANG_CODE}.ipa"
           zip -qry -0 "$OUT_IPA" Payload
           rm -rf "$RUNNER_TEMP/repack"
 
-          # Режем файлы > 1.9 ГБ на части под лимит GitHub Releases (2 ГБ на файл)
+          # Если нужен RomFS.img — ищем его рядом с IPA или в рабочей папке и режем по 1.9 ГБ
+          if [ "$UPLOAD_ROMFS" = "true" ]; then
+            ROMFS_FILE=$(find "$RUNNER_TEMP/out" "$GAME_TARGET" "$GITHUB_WORKSPACE/nxnative" -maxdepth 4 -iname "romfs.img" -type f 2>/dev/null | head -n 1 || true)
+            if [ -n "$ROMFS_FILE" ]; then
+              echo "Found RomFS image: $ROMFS_FILE"
+              mv "$ROMFS_FILE" "$RUNNER_TEMP/release/RomFS.img"
+            else
+              echo "WARNING: Отдельный RomFS.img не найден (проверь логи build_ipa_from_nsp.py)"
+            fi
+          fi
+
+          # Освобождаем место перед нарезкой под лимит GitHub Releases (2 ГБ/файл)
+          rm -rf "$RUNNER_TEMP/dl"
+
           for f in "$RUNNER_TEMP/release"/*; do
             SIZE=$(stat -f%z "$f")
             if [ "$SIZE" -gt 1990000000 ]; then
@@ -289,7 +280,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="dkb-${BUILD_TAG}-$(date +%Y%m%d-%H%M)"
+          TAG="dkb-nxnative-${NX_COMMIT}-$(date +%Y%m%d-%H%M)"
           gh release create "$TAG" "$RUNNER_TEMP/release"/* \
-            --title "DK Bananza iOS (${BUILD_TAG}, ${LANG_CODE})" \
-            --notes "Built via ${BUILD_TAG} with DM_LANG=${{ inputs.lang_code }} and DM_THERMAL_CAP=0."
+            --title "DK Bananza iOS (nxnative ${NX_COMMIT}, ${LANG_CODE})" \
+            --notes "Built from seedds/nxnative@${NX_COMMIT} (--romfs separate), DM_LANG=${{ inputs.lang_code }}, DM_THERMAL_CAP=0."
