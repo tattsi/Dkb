@@ -1,0 +1,1175 @@
+name: Build Donkey Kong Bananza (seedds/nxnative + Pro Pad Editor v2)
+
+on:
+  workflow_dispatch:
+    inputs:
+      lang_code:
+        description: "Язык игры (DM_LANG)"
+        required: false
+        default: "ru"
+        type: string
+      extra_env:
+        description: "Доп. строки для env.txt через ; (например: DM_VSYNC_HZ=60)"
+        required: false
+        default: "DM_VSYNC_HZ=60"
+        type: string
+      magnet_url:
+        description: "Доп. magnet-ссылка (если не клал .torrent в torrents/)"
+        required: false
+        default: ""
+        type: string
+      retention_days:
+        description: "Сколько дней хранить артефакт (1-90)"
+        required: false
+        default: "3"
+        type: string
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repo (with torrents/)
+        uses: actions/checkout@v4
+
+      - name: Clone seedds/nxnative (latest main, fail-fast before heavy steps)
+        run: |
+          git clone --depth 1 https://github.com/seedds/nxnative.git nxnative
+          cd nxnative
+          echo "NX_COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          git log -1 --oneline
+
+      - name: Patch DmGamepad.m (circular right stick + 120Hz visual editor)
+        run: |
+          python3 - << 'PY'
+          import pathlib, re
+
+          p = pathlib.Path("nxnative/dm/ios/Sources/DmGamepad.m")
+          src = p.read_text(encoding="utf-8")
+
+          patches = [
+              (
+                  "constants",
+                  r"    K_RSTICK_R = 60,[^\n]*\n    K_RSWIPE = 1\.0 / 3,[^\n]*",
+                  "    K_RSTICK_R = 56,                                // drawn right stick radius",
+                  0,
+              ),
+              (
+                  "editor enums and helpers",
+                  r"enum \{ P_LSTICK = 0, P_DPAD, P_RSTICK, P_L3R3, P_N \};[^\n]*",
+                  "enum { P_LSTICK = 0, P_DPAD, P_RSTICK, P_L3R3, P_N };\n"
+                  "static NSString *const k_editor_key = @\"DmPadEditorV1\";\n"
+                  "enum { E_LSTICK = 0, E_RSTICK, E_DPAD, E_FACE, E_ZL, E_L, E_ZR, E_R, E_LS, E_RS, E_MINUS, E_PLUS, E_N };\n"
+                  "static int edGroupForBtn(int b) {\n"
+                  "    switch (b) {\n"
+                  "        case B_ZL: return E_ZL; case B_L: return E_L; case B_ZR: return E_ZR; case B_R: return E_R;\n"
+                  "        case B_LS: return E_LS; case B_RS: return E_RS; case B_MINUS: return E_MINUS; case B_PLUS: return E_PLUS;\n"
+                  "        default: return -1;\n"
+                  "    }\n"
+                  "}\n"
+                  "static int edBtnForGroup(int g) {\n"
+                  "    switch (g) {\n"
+                  "        case E_ZL: return B_ZL; case E_L: return B_L; case E_ZR: return B_ZR; case E_R: return B_R;\n"
+                  "        case E_LS: return B_LS; case E_RS: return B_RS; case E_MINUS: return B_MINUS; case E_PLUS: return B_PLUS;\n"
+                  "        default: return -1;\n"
+                  "    }\n"
+                  "}\n"
+                  "static int edTwinGroup(int g) {\n"
+                  "    switch (g) {\n"
+                  "        case E_LSTICK: return E_RSTICK; case E_RSTICK: return E_LSTICK;\n"
+                  "        case E_DPAD: return E_FACE; case E_FACE: return E_DPAD;\n"
+                  "        case E_ZL: return E_ZR; case E_ZR: return E_ZL;\n"
+                  "        case E_L: return E_R; case E_R: return E_L;\n"
+                  "        case E_LS: return E_RS; case E_RS: return E_LS;\n"
+                  "        case E_MINUS: return E_PLUS; case E_PLUS: return E_MINUS;\n"
+                  "        default: return -1;\n"
+                  "    }\n"
+                  "}\n"
+                  "static NSString *edGroupName(int g) {\n"
+                  "    static NSString *const n[E_N] = {@\"Л. стик\", @\"П. стик\", @\"Крест.\", @\"ABXY\", @\"ZL\", @\"L\", @\"ZR\", @\"R\", @\"L3\", @\"R3\", @\"−\", @\"+\"};\n"
+                  "    return (g >= 0 && g < E_N) ? n[g] : @\"Элемент\";\n"
+                  "}",
+                  0,
+              ),
+              (
+                  "forward declare editor methods on DmGamepad",
+                  re.escape("- (BOOL)menuRevealedBy:(UIEvent *)e;\n@end"),
+                  "- (BOOL)menuRevealedBy:(UIEvent *)e;\n"
+                  "- (CGFloat)edScale:(int)g;\n"
+                  "- (void)enterPadEditor;\n"
+                  "- (void)exitPadEditor;\n"
+                  "- (void)saveEditorPrefs;\n"
+                  "- (void)updateEdUI;\n"
+                  "- (void)edLayoutBar;\n"
+                  "- (void)edUpdateGroupLayout:(int)g resized:(BOOL)resized;\n"
+                  "- (void)edUpdateHighlight;\n"
+                  "- (void)edClearGuide;\n"
+                  "- (void)edDrawGrid;\n"
+                  "- (BOOL)edGroupVisible:(int)g;\n"
+                  "- (CGPoint)edGroupCenter:(int)g;\n"
+                  "- (CGFloat)edGroupRadius:(int)g;\n"
+                  "- (int)edHitGroupAt:(CGPoint)p;\n"
+                  "@end",
+                  0,
+              ),
+              (
+                  "replace _rCentre with editor ivars",
+                  r"    CGPoint _rCentre;[^\n]*",
+                  "    BOOL _editing, _edBarBottom, _edSnap;\n"
+                  "    BOOL _edSnapX, _edSnapY;\n"
+                  "    int _edSelected;\n"
+                  "    BOOL _edHasPos[E_N];\n"
+                  "    CGPoint _edPos[E_N];\n"
+                  "    CGFloat _edScale[E_N];\n"
+                  "    UITouch *_edDragTouch;\n"
+                  "    CGPoint _edDragOffset;\n"
+                  "    UIView *_edBar;\n"
+                  "    UILabel *_edLabel;\n"
+                  "    UIButton *_edSnapBtn;\n"
+                  "    CAShapeLayer *_edGrid, *_edGuide, *_edHighlight;",
+                  0,
+              ),
+              (
+                  "add _rRing/_rKnob ivars",
+                  r"    CAShapeLayer \*_ring, \*_knob;[^\n]*",
+                  "    CAShapeLayer *_ring, *_knob;\n    CAShapeLayer *_rRing, *_rKnob;",
+                  0,
+              ),
+              (
+                  "initWithFrame right stick & editor layers",
+                  r"        _ring = shape\(_controls\); _ring\.fillColor = k_ringFill\.CGColor;\n"
+                  r"        _knob = shape\(_controls\);\n"
+                  r"        CAShapeLayer \*in = \[CAShapeLayer layer\]; in\.fillColor = nil; in\.strokeColor = k_line\.CGColor; in\.lineWidth = 1\.5;[^\n]*\n"
+                  r"        \[_knob addSublayer:in\];",
+                  "        _ring = shape(_controls); _ring.fillColor = k_ringFill.CGColor;\n"
+                  "        _knob = shape(_controls);\n"
+                  "        CAShapeLayer *in = [CAShapeLayer layer]; in.fillColor = nil; in.strokeColor = k_line.CGColor; in.lineWidth = 1.5;\n"
+                  "        [_knob addSublayer:in];\n"
+                  "        _rRing = shape(_controls); _rRing.fillColor = k_ringFill.CGColor;\n"
+                  "        _rKnob = shape(_controls);\n"
+                  "        CAShapeLayer *rin = [CAShapeLayer layer]; rin.fillColor = nil; rin.strokeColor = k_line.CGColor; rin.lineWidth = 1.5;\n"
+                  "        [_rKnob addSublayer:rin];\n"
+                  "        _edGrid = [CAShapeLayer layer];\n"
+                  "        _edGrid.fillColor = nil;\n"
+                  "        _edGrid.strokeColor = [UIColor colorWithWhite:1 alpha:0.09].CGColor;\n"
+                  "        _edGrid.lineWidth = 0.75;\n"
+                  "        _edGrid.hidden = YES;\n"
+                  "        [self.layer insertSublayer:_edGrid below:_controls];\n"
+                  "        _edGuide = [CAShapeLayer layer];\n"
+                  "        _edGuide.fillColor = nil;\n"
+                  "        _edGuide.strokeColor = [UIColor colorWithRed:0.25 green:0.90 blue:1.0 alpha:0.85].CGColor;\n"
+                  "        _edGuide.lineWidth = 1.25;\n"
+                  "        _edGuide.lineDashPattern = @[@5, @4];\n"
+                  "        _edGuide.hidden = YES;\n"
+                  "        [self.layer addSublayer:_edGuide];\n"
+                  "        _edHighlight = [CAShapeLayer layer];\n"
+                  "        _edHighlight.fillColor = [UIColor colorWithRed:0 green:0.8 blue:1 alpha:0.12].CGColor;\n"
+                  "        _edHighlight.strokeColor = [UIColor colorWithRed:0.25 green:0.88 blue:1 alpha:0.95].CGColor;\n"
+                  "        _edHighlight.lineWidth = 2.25;\n"
+                  "        _edHighlight.lineDashPattern = @[@7, @5];\n"
+                  "        _edHighlight.hidden = YES;\n"
+                  "        [self.layer addSublayer:_edHighlight];\n"
+                  "        for (int i = 0; i < E_N; i++) _edScale[i] = 1.0;\n"
+                  "        _edSelected = E_RSTICK; _edSnap = YES;",
+                  0,
+              ),
+              (
+                  "inject editor action into gear menu",
+                  re.escape("        _menu.menu = CFBridgingRelease(dm_game_menu()); _menu.showsMenuAsPrimaryAction = YES;"),
+                  "        UIMenu *origMenu = CFBridgingRelease(dm_game_menu());\n"
+                  "        if (origMenu) {\n"
+                  "            __weak DmGamepad *edWeak = self;\n"
+                  "            UIAction *editAct = [UIAction actionWithTitle:@\"Редактор пада\" image:[UIImage systemImageNamed:@\"slider.horizontal.3\"] identifier:nil handler:^(UIAction *a) {\n"
+                  "                (void)a;\n"
+                  "                dispatch_async(dispatch_get_main_queue(), ^{ [edWeak enterPadEditor]; });\n"
+                  "            }];\n"
+                  "            NSMutableArray<UIMenuElement *> *mItems = [origMenu.children mutableCopy] ?: [NSMutableArray array];\n"
+                  "            [mItems addObject:editAct];\n"
+                  "            _menu.menu = [origMenu menuByReplacingChildren:mItems];\n"
+                  "        }\n"
+                  "        _menu.showsMenuAsPrimaryAction = YES;",
+                  0,
+              ),
+              (
+                  "customChanged includes editor",
+                  re.escape(
+                      "- (BOOL)customChanged {\n"
+                      "    if (_swapFace || _padScale != 100 || _padOpacity != 100) return YES;\n"
+                      "    for (int c = 0; c < P_N; c++) if (_hidden[c]) return YES;\n"
+                      "    return NO;\n"
+                      "}"
+                  ),
+                  "- (BOOL)customChanged {\n"
+                  "    if (_swapFace || _padScale != 100 || _padOpacity != 100) return YES;\n"
+                  "    for (int c = 0; c < P_N; c++) if (_hidden[c]) return YES;\n"
+                  "    for (int i = 0; i < E_N; i++) if (_edHasPos[i] || fabs([self edScale:i] - 1.0) > 0.001) return YES;\n"
+                  "    return NO;\n"
+                  "}",
+                  0,
+              ),
+              (
+                  "loadCustomPrefs loads editor layout",
+                  re.escape("        if (ok) memcpy(_hidden, h, sizeof _hidden);\n    }\n}"),
+                  "        if (ok) memcpy(_hidden, h, sizeof _hidden);\n"
+                  "    }\n"
+                  "    NSArray *ed = [d arrayForKey:k_editor_key];\n"
+                  "    if (ed.count == E_N) {\n"
+                  "        for (int i = 0; i < E_N; i++) {\n"
+                  "            id item = ed[i];\n"
+                  "            if (![item isKindOfClass:NSDictionary.class]) continue;\n"
+                  "            NSDictionary *dict = (NSDictionary *)item;\n"
+                  "            id m = dict[@\"m\"], x = dict[@\"x\"], y = dict[@\"y\"], s = dict[@\"s\"];\n"
+                  "            if ([m isKindOfClass:NSNumber.class] && [m boolValue] &&\n"
+                  "                [x isKindOfClass:NSNumber.class] && [y isKindOfClass:NSNumber.class]) {\n"
+                  "                double xv = [x doubleValue], yv = [y doubleValue];\n"
+                  "                if (isfinite(xv) && isfinite(yv) && xv >= 0 && xv <= 1 && yv >= 0 && yv <= 1) {\n"
+                  "                    _edHasPos[i] = YES; _edPos[i] = CGPointMake(xv, yv);\n"
+                  "                }\n"
+                  "            }\n"
+                  "            if ([s isKindOfClass:NSNumber.class]) {\n"
+                  "                double sv = [s doubleValue];\n"
+                  "                if (isfinite(sv) && sv >= 0.5 && sv <= 2.0) _edScale[i] = sv;\n"
+                  "            }\n"
+                  "        }\n"
+                  "    }\n"
+                  "}",
+                  0,
+              ),
+              (
+                  "applyOpacity right stick",
+                  re.escape(
+                      "    _ring.fillColor = _cRingFill.CGColor; _ring.strokeColor = _cLine.CGColor; _ring.shadowOpacity = sh;\n"
+                      "    _knob.strokeColor = _cLine.CGColor; _knob.shadowOpacity = sh;\n"
+                      "    ((CAShapeLayer *)_knob.sublayers.firstObject).strokeColor = _cLine.CGColor;"
+                  ),
+                  "    _ring.fillColor = _cRingFill.CGColor; _ring.strokeColor = _cLine.CGColor; _ring.shadowOpacity = sh;\n"
+                  "    _knob.strokeColor = _cLine.CGColor; _knob.shadowOpacity = sh;\n"
+                  "    ((CAShapeLayer *)_knob.sublayers.firstObject).strokeColor = _cLine.CGColor;\n"
+                  "    _rRing.fillColor = _cRingFill.CGColor; _rRing.strokeColor = _cLine.CGColor; _rRing.shadowOpacity = sh;\n"
+                  "    _rKnob.strokeColor = _cLine.CGColor; _rKnob.shadowOpacity = sh;\n"
+                  "    ((CAShapeLayer *)_rKnob.sublayers.firstObject).strokeColor = _cLine.CGColor;",
+                  0,
+              ),
+              (
+                  "resetCustomPrefs clears editor",
+                  re.escape(
+                      "    if (!_ignoreSaved) {\n"
+                      "        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;\n"
+                      "        for (NSString *k in @[k_swap_face_key, k_show_key, k_scale_key, k_opacity_key]) [d removeObjectForKey:k];\n"
+                      "    }"
+                  ),
+                  "    memset(_edHasPos, 0, sizeof _edHasPos);\n"
+                  "    for (int i = 0; i < E_N; i++) _edScale[i] = 1.0;\n"
+                  "    if (!_ignoreSaved) {\n"
+                  "        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;\n"
+                  "        for (NSString *k in @[k_swap_face_key, k_show_key, k_scale_key, k_opacity_key, k_editor_key]) [d removeObjectForKey:k];\n"
+                  "    }",
+                  0,
+              ),
+              (
+                  "applyLayout right stick visibility",
+                  re.escape("    _ring.hidden = _knob.hidden = _tap || !self.leftStickOn;"),
+                  "    _ring.hidden = _knob.hidden = _tap || !self.leftStickOn;\n"
+                  "    _rRing.hidden = _rKnob.hidden = _tap || !self.rightStickOn;",
+                  0,
+              ),
+              (
+                  "geometry with per-group custom position & scale",
+                  r"- \(CGPoint\)faceCenter \{.*?return CGRectMake\(c\.x - w / 2, c\.y - h / 2, w, h\); \}",
+                  "- (CGFloat)edScale:(int)g {\n"
+                  "    if (g < 0 || g >= E_N) return 1.0;\n"
+                  "    CGFloat s = _edScale[g];\n"
+                  "    return (s >= 0.5 && s <= 2.0) ? s : 1.0;\n"
+                  "}\n"
+                  "- (CGPoint)edPoint:(int)g {\n"
+                  "    CGRect b = self.bounds;\n"
+                  "    CGFloat m = 16;\n"
+                  "    CGFloat x = MIN(b.size.width - m, MAX(m, _edPos[g].x * b.size.width));\n"
+                  "    CGFloat y = MIN(b.size.height - m, MAX(m, _edPos[g].y * b.size.height));\n"
+                  "    return CGPointMake(x, y);\n"
+                  "}\n"
+                  "- (BOOL)edHasCustomPos:(int)g {\n"
+                  "    return g >= 0 && g < E_N && _edHasPos[g] && self.bounds.size.width > 32 && self.bounds.size.height > 32;\n"
+                  "}\n"
+                  "- (CGPoint)faceCenter {\n"
+                  "    if ([self edHasCustomPos:E_FACE]) return [self edPoint:E_FACE];\n"
+                  "    CGRect s = self.corner; CGFloat u = self.u;\n"
+                  "    if (self.portraitControls) return [self portraitThumbCenter:YES];\n"
+                  "    CGFloat edge = _layout.separated ? self.faceGap + self.faceHitR : 0;\n"
+                  "    return side(s, 1, MAX(K_FACE_X * u, edge), CGRectGetMaxY(s) - MAX(K_PAD_Y * u, edge));\n"
+                  "}\n"
+                  "- (CGFloat)faceGap { return K_FACE_GAP * self.u * [self edScale:E_FACE]; }\n"
+                  "- (CGFloat)faceR { return K_FACE_R * self.u * [self edScale:E_FACE]; }\n"
+                  "- (CGFloat)faceHitR { return MAX(self.faceR * 1.25, _layout.separated ? 22 : 0); }\n"
+                  "- (CGPoint)facePos:(int)b { CGPoint c = self.faceCenter; CGFloat g = self.faceGap;\n"
+                  "    if (_swapFace) b ^= 1;\n"
+                  "    switch (b) { case B_A: return CGPointMake(c.x + g, c.y); case B_B: return CGPointMake(c.x, c.y + g); case B_X: return CGPointMake(c.x, c.y - g); default: return CGPointMake(c.x - g, c.y); } }\n"
+                  "- (CGPoint)defaultLeftStickHome {\n"
+                  "    if (self.portraitControls) {\n"
+                  "        CGPoint p = [self portraitThumbCenter:NO];\n"
+                  "        if (self.dpadOn) p.x -= self.dpadR + 6 * self.u;\n"
+                  "        return p;\n"
+                  "    }\n"
+                  "    CGRect s = self.corner;\n"
+                  "    return side(s, 0, K_STICK_X * self.u, CGRectGetMaxY(s) - K_PAD_Y * self.u);\n"
+                  "}\n"
+                  "- (CGPoint)stickHome {\n"
+                  "    if ([self edHasCustomPos:E_LSTICK]) return [self edPoint:E_LSTICK];\n"
+                  "    return self.defaultLeftStickHome;\n"
+                  "}\n"
+                  "- (CGPoint)rightStickHome {\n"
+                  "    if ([self edHasCustomPos:E_RSTICK]) return [self edPoint:E_RSTICK];\n"
+                  "    if (self.portraitControls) {\n"
+                  "        CGPoint p = [self portraitThumbCenter:YES];\n"
+                  "        p.x -= self.faceGap + self.faceR + K_RSTICK_R * self.u * 0.5;\n"
+                  "        p.y += self.faceGap;\n"
+                  "        return p;\n"
+                  "    }\n"
+                  "    CGRect s = self.corner; CGFloat u = self.u;\n"
+                  "    return side(s, 1, K_LOW_X * u, CGRectGetMaxY(s) - K_LOW_Y * u);\n"
+                  "}\n"
+                  "- (CGPoint)stickCentre:(int)i { return i ? self.rightStickHome : self.stickHome; }\n"
+                  "- (CGFloat)stickR:(int)i { return (i ? K_RSTICK_R * [self edScale:E_RSTICK] : K_STICK_R * [self edScale:E_LSTICK]) * self.u; }\n"
+                  "- (CGPoint)dpadCenter {\n"
+                  "    if ([self edHasCustomPos:E_DPAD]) return [self edPoint:E_DPAD];\n"
+                  "    if (self.portraitControls) {\n"
+                  "        CGPoint p = [self portraitThumbCenter:NO];\n"
+                  "        if (self.leftStickOn) p.x += [self stickR:0] + 6 * self.u;\n"
+                  "        return p;\n"
+                  "    }\n"
+                  "    if (!self.leftStickOn) return self.defaultLeftStickHome;\n"
+                  "    CGRect s = self.corner; CGFloat u = self.u;\n"
+                  "    return side(s, 0, K_LOW_X * u, CGRectGetMaxY(s) - K_LOW_Y * u);\n"
+                  "}\n"
+                  "- (CGFloat)dpadR { return (self.leftStickOn ? K_DPAD_R : K_STICK_R) * self.u * [self edScale:E_DPAD]; }\n"
+                  "static BOOL isDrop(int b) { return b == B_ZL || b == B_L || b == B_ZR || b == B_R; }\n"
+                  "static BOOL isClick(int b) { return b == B_LS || b == B_RS; }\n"
+                  "- (CGPoint)dropCenter:(int)b {\n"
+                  "    int g = edGroupForBtn(b);\n"
+                  "    if ([self edHasCustomPos:g]) return [self edPoint:g];\n"
+                  "    CGRect s = self.safe; CGFloat u = self.u; BOOL z = b == B_ZL || b == B_ZR;\n"
+                  "    CGFloat edge = _layout.separated ? 22 : 0;\n"
+                  "    return side(s, b == B_ZR || b == B_R, MAX((z ? K_ZL_X : K_L_X) * u, edge), CGRectGetMinY(s) + MAX((z ? K_ZL_Y : K_L_Y) * u, edge));\n"
+                  "}\n"
+                  "- (CGFloat)dropR:(int)b { return (b == B_ZL || b == B_ZR ? K_ZL_R : K_L_R) * self.u * [self edScale:edGroupForBtn(b)]; }\n"
+                  "- (CGPoint)clickCenter:(int)b {\n"
+                  "    int g = edGroupForBtn(b);\n"
+                  "    if ([self edHasCustomPos:g]) return [self edPoint:g];\n"
+                  "    CGRect s = self.safe; CGFloat u = self.u; CGFloat edge = _layout.separated ? 22 : 0;\n"
+                  "    return side(s, b == B_RS, MAX(K_CLICK_X * u, edge), CGRectGetMinY(s) + MAX(K_ZL_Y * u, edge));\n"
+                  "}\n"
+                  "- (CGFloat)clickR:(int)b { return K_CLICK_R * self.u * [self edScale:edGroupForBtn(b)]; }\n"
+                  "- (CGRect)pillRect:(int)b {\n"
+                  "    int g = edGroupForBtn(b);\n"
+                  "    CGFloat sc = [self edScale:g];\n"
+                  "    CGRect s = self.safe; CGFloat u = self.u, w = K_PILL_W * u * sc, h = K_PILL_H * u * sc;\n"
+                  "    CGPoint c = [self edHasCustomPos:g] ? [self edPoint:g]\n"
+                  "        : CGPointMake(CGRectGetMidX(s) + (b == B_PLUS ? K_PILL_DX : -K_PILL_DX) * u, CGRectGetMinY(s) + MAX(K_PILL_Y * u, _layout.separated ? 14 : 0));\n"
+                  "    return CGRectMake(c.x - w / 2, c.y - h / 2, w, h);\n"
+                  "}",
+                  re.DOTALL,
+              ),
+              (
+                  "menuPositionLeavesControlsFree right stick",
+                  re.escape("    if (self.dpadOn && dist(p, self.dpadCenter) <= self.dpadR + hr) return NO;"),
+                  "    if (self.dpadOn && dist(p, self.dpadCenter) <= self.dpadR + hr) return NO;\n"
+                  "    if (self.rightStickOn && dist(p, self.rightStickHome) <= [self stickR:1] + hr) return NO;",
+                  0,
+              ),
+              (
+                  "menuPositionLeavesControlsFree clickR",
+                  re.escape("        else if (isClick(b)) { if (dist(p, [self clickCenter:b]) <= K_CLICK_R * u + hr) return NO; }"),
+                  "        else if (isClick(b)) { if (dist(p, [self clickCenter:b]) <= [self clickR:b] + hr) return NO; }",
+                  0,
+              ),
+              (
+                  "buttonDistance clickR",
+                  re.escape("    if (isClick(b)) return dist(p, [self clickCenter:b]) / MAX(K_CLICK_R * u * 1.35, _layout.separated ? 22 : 0);"),
+                  "    if (isClick(b)) return dist(p, [self clickCenter:b]) / MAX([self clickR:b] * 1.35, _layout.separated ? 22 : 0);",
+                  0,
+              ),
+              (
+                  "recompute refresh both sticks",
+                  r"    BOOL stick = _stick\[0\] != nil;[^\n]*",
+                  "    BOOL stick = _stick[0] != nil || _stick[1] != nil;",
+                  0,
+              ),
+              (
+                  "controlAt editing guard",
+                  re.escape("- (BOOL)controlAt:(CGPoint)p {\n    if (_padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return NO;"),
+                  "- (BOOL)controlAt:(CGPoint)p {\n"
+                  "    if (_editing) return YES;\n"
+                  "    if (_padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return NO;",
+                  0,
+              ),
+              (
+                  "controlAt right stick",
+                  re.escape("    return self.rightStickOn && !_stick[1] && [self inRightArea:p];"),
+                  "    return self.rightStickOn && !_stick[1] && dist(p, self.rightStickHome) / MAX([self stickR:1] * K_STICK_GRAB, _layout.separated ? 22 : 0) < 1;",
+                  0,
+              ),
+              (
+                  "touchesBegan editing mode with toolbar guard",
+                  re.escape("- (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {\n    BOOL game = NO;"),
+                  "- (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {\n"
+                  "    if (_editing) {\n"
+                  "        if (!_edDragTouch) {\n"
+                  "            UITouch *t = ts.anyObject;\n"
+                  "            CGPoint p = [t locationInView:self];\n"
+                  "            if (_edBar && !_edBar.hidden && CGRectContainsPoint(_edBar.frame, p)) return;\n"
+                  "            int hit = [self edHitGroupAt:p];\n"
+                  "            if (hit >= 0) {\n"
+                  "                _edSelected = hit; _edDragTouch = t;\n"
+                  "                _edSnapX = NO; _edSnapY = NO;\n"
+                  "                CGPoint c = [self edGroupCenter:hit];\n"
+                  "                _edDragOffset = CGPointMake(c.x - p.x, c.y - p.y);\n"
+                  "                [_touchFeedback impactOccurredWithIntensity:0.45]; [_touchFeedback prepare];\n"
+                  "                [self updateEdUI];\n"
+                  "                [CATransaction begin]; [CATransaction setDisableActions:YES];\n"
+                  "                [self edUpdateHighlight]; [self edClearGuide];\n"
+                  "                [CATransaction commit];\n"
+                  "            }\n"
+                  "        }\n"
+                  "        return;\n"
+                  "    }\n"
+                  "    BOOL game = NO;",
+                  0,
+              ),
+              (
+                  "touchesBegan right stick circle grab",
+                  r"        if \(self\.leftStickOn && !_stick\[0\]\) \{ CGFloat s = dist\(p, self\.stickHome\) / MAX\(\[self stickR:0\] \* K_STICK_GRAB, _layout\.separated \? 22 : 0\); if \(s < best\) \{ best = s; kind = C_STICK; \} \}\n"
+                  r"        if \(kind == C_NONE && self\.rightStickOn && !_stick\[1\] && \[self inRightArea:p\]\) \{ kind = C_STICK; idx = 1; _rCentre = p; \}[^\n]*",
+                  "        if (self.leftStickOn && !_stick[0]) { CGFloat s = dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0); if (s < best) { best = s; kind = C_STICK; idx = 0; } }\n"
+                  "        if (self.rightStickOn && !_stick[1]) { CGFloat rs = dist(p, self.rightStickHome) / MAX([self stickR:1] * K_STICK_GRAB, _layout.separated ? 22 : 0); if (rs < best) { best = rs; kind = C_STICK; idx = 1; } }",
+                  0,
+              ),
+              (
+                  "touchesMoved optimized 120Hz drag with magnetic snap",
+                  re.escape("- (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {\n    BOOL game = NO;"),
+                  "- (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {\n"
+                  "    if (_editing) {\n"
+                  "        if (_edDragTouch && [ts containsObject:_edDragTouch] && _edSelected >= 0 && _edSelected < E_N) {\n"
+                  "            CGPoint p = [_edDragTouch locationInView:self];\n"
+                  "            CGRect b = self.bounds;\n"
+                  "            if (b.size.width > 32 && b.size.height > 32) {\n"
+                  "                CGFloat margin = MIN([self edGroupRadius:_edSelected] * 0.45, 28);\n"
+                  "                if (margin < 16) margin = 16;\n"
+                  "                CGFloat nx = MIN(b.size.width - margin, MAX(margin, p.x + _edDragOffset.x));\n"
+                  "                CGFloat ny = MIN(b.size.height - margin, MAX(margin, p.y + _edDragOffset.y));\n"
+                  "                BOOL sx = NO, sy = NO;\n"
+                  "                CGFloat gx = 0, gy = 0;\n"
+                  "                if (_edSnap) {\n"
+                  "                    int twin = edTwinGroup(_edSelected);\n"
+                  "                    if (twin >= 0 && [self edGroupVisible:twin]) {\n"
+                  "                        CGPoint tc = [self edGroupCenter:twin];\n"
+                  "                        if (fabs(ny - tc.y) <= 8) { ny = tc.y; sy = YES; gy = tc.y; }\n"
+                  "                        CGFloat mx = b.size.width - tc.x;\n"
+                  "                        if (fabs(nx - mx) <= 8) { nx = mx; sx = YES; gx = mx; }\n"
+                  "                    }\n"
+                  "                    if (!sy && (_edSelected == E_RSTICK || _edSelected == E_DPAD)) {\n"
+                  "                        int other = (_edSelected == E_RSTICK) ? E_DPAD : E_RSTICK;\n"
+                  "                        if ([self edGroupVisible:other]) {\n"
+                  "                            CGPoint oc = [self edGroupCenter:other];\n"
+                  "                            if (fabs(ny - oc.y) <= 8) { ny = oc.y; sy = YES; gy = oc.y; }\n"
+                  "                            CGFloat mx = b.size.width - oc.x;\n"
+                  "                            if (!sx && fabs(nx - mx) <= 8) { nx = mx; sx = YES; gx = mx; }\n"
+                  "                        }\n"
+                  "                    }\n"
+                  "                    if (!sx && fabs(nx - b.size.width * 0.5) <= 6) { nx = b.size.width * 0.5; sx = YES; gx = nx; }\n"
+                  "                    if (!sx) nx = round(nx / 4.0) * 4.0;\n"
+                  "                    if (!sy) ny = round(ny / 4.0) * 4.0;\n"
+                  "                }\n"
+                  "                if ((sx && !_edSnapX) || (sy && !_edSnapY)) {\n"
+                  "                    [_touchFeedback impactOccurredWithIntensity:0.35]; [_touchFeedback prepare];\n"
+                  "                }\n"
+                  "                _edSnapX = sx; _edSnapY = sy;\n"
+                  "                _edHasPos[_edSelected] = YES;\n"
+                  "                _edPos[_edSelected] = CGPointMake(nx / b.size.width, ny / b.size.height);\n"
+                  "                [CATransaction begin]; [CATransaction setDisableActions:YES];\n"
+                  "                [self edUpdateGroupLayout:_edSelected resized:NO];\n"
+                  "                if (sx || sy) {\n"
+                  "                    CGMutablePathRef gp = CGPathCreateMutable();\n"
+                  "                    if (sy) { CGPathMoveToPoint(gp, NULL, 0, gy); CGPathAddLineToPoint(gp, NULL, b.size.width, gy); }\n"
+                  "                    if (sx) { CGPathMoveToPoint(gp, NULL, gx, 0); CGPathAddLineToPoint(gp, NULL, gx, b.size.height); }\n"
+                  "                    _edGuide.path = gp; _edGuide.hidden = NO; CGPathRelease(gp);\n"
+                  "                } else {\n"
+                  "                    _edGuide.hidden = YES;\n"
+                  "                }\n"
+                  "                [CATransaction commit];\n"
+                  "            }\n"
+                  "        }\n"
+                  "        return;\n"
+                  "    }\n"
+                  "    BOOL game = NO;",
+                  0,
+              ),
+              (
+                  "touchesMoved fixed right stick",
+                  r"        else if \(c == C_STICK\) \{ _stickNow\[v >> 8\] = p;\n"
+                  r"            if \(\(v >> 8\) == 1\) \{ CGFloat d = dist\(p, _rCentre\), R = \[self stickR:1\];[^\n]*\n"
+                  r"                if \(d > R\) _rCentre = CGPointMake\(p\.x - \(p\.x - _rCentre\.x\) \* R / d, p\.y - \(p\.y - _rCentre\.y\) \* R / d\); \} \}",
+                  "        else if (c == C_STICK) { _stickNow[v >> 8] = p; }",
+                  0,
+              ),
+              (
+                  "endTouches editing mode",
+                  re.escape("- (void)endTouches:(NSSet<UITouch *> *)ts tapped:(BOOL)ended {\n    BOOL game = NO;"),
+                  "- (void)endTouches:(NSSet<UITouch *> *)ts tapped:(BOOL)ended {\n"
+                  "    if (_editing) {\n"
+                  "        if (_edDragTouch && [ts containsObject:_edDragTouch]) {\n"
+                  "            _edDragTouch = nil; _edSnapX = NO; _edSnapY = NO;\n"
+                  "            [self edClearGuide];\n"
+                  "            [self saveEditorPrefs];\n"
+                  "        }\n"
+                  "        return;\n"
+                  "    }\n"
+                  "    BOOL game = NO;",
+                  0,
+              ),
+              (
+                  "reset saves and clears active editor drag",
+                  re.escape("- (void)reset { [_owner removeAllObjects];"),
+                  "- (void)reset { if (_edDragTouch) { _edDragTouch = nil; _edSnapX = NO; _edSnapY = NO; [self edClearGuide]; [self saveEditorPrefs]; } [_owner removeAllObjects];",
+                  0,
+              ),
+              (
+                  "add fast moveLabel helper",
+                  re.escape("    t.frame = CGRectMake(c.x - w / 2, c.y - h / 2, w, h);\n    CFRelease(f);\n}"),
+                  "    t.frame = CGRectMake(c.x - w / 2, c.y - h / 2, w, h);\n"
+                  "    CFRelease(f);\n"
+                  "}\n"
+                  "static void moveLabel(CATextLayer *t, CGPoint c) { if (t) t.position = c; }",
+                  0,
+              ),
+              (
+                  "layoutSubviews scaled button paths & labels",
+                  r"    for \(int b = B_A; b <= B_Y; b\+\+\) \{.*?placeLabel\(_label\[b\], CGPointMake\(CGRectGetMidX\(rc\), CGRectGetMidY\(rc\)\), 18 \* u\);\n        \}\n    \}",
+                  "    CGFloat fsc = [self edScale:E_FACE];\n"
+                  "    for (int b = B_A; b <= B_Y; b++) { CGPoint c = [self facePos:b]; setPath(_key[b], circlePath(c, self.faceR)); placeLabel(_label[b], c, 20 * u * fsc); }\n"
+                  "    for (int i = 0; i < (int)(sizeof k_btns / sizeof *k_btns); i++) { int b = k_btns[i];\n"
+                  "        CGFloat bsc = [self edScale:edGroupForBtn(b)];\n"
+                  "        if (isDrop(b)) {\n"
+                  "            BOOL right = b == B_ZR || b == B_R; CGPoint c = [self dropCenter:b];\n"
+                  "            setPath(_key[b], dropPath(c, [self dropR:b], right ? -M_PI_4 : -3 * M_PI_4, 4 * u * bsc)); placeLabel(_label[b], c, 16 * u * bsc);\n"
+                  "        } else if (isClick(b)) {\n"
+                  "            CGPoint c = [self clickCenter:b]; setPath(_key[b], circlePath(c, [self clickR:b])); placeLabel(_label[b], c, 13 * u * bsc);\n"
+                  "        } else {\n"
+                  "            CGRect rc = [self pillRect:b];\n"
+                  "            setPath(_key[b], CGPathCreateWithRoundedRect(rc, rc.size.height / 2, rc.size.height / 2, NULL)); placeLabel(_label[b], CGPointMake(CGRectGetMidX(rc), CGRectGetMidY(rc)), 18 * u * bsc);\n"
+                  "        }\n"
+                  "    }",
+                  re.DOTALL,
+              ),
+              (
+                  "layoutSubviews sticks, grid, editor bar & highlight",
+                  re.escape(
+                      "    setPath(_ring, circlePath(self.stickHome, [self stickR:0]));\n"
+                      "    CGFloat k = K_KNOB_R * u; _knob.bounds = CGRectMake(0, 0, 2 * k, 2 * k);\n"
+                      "    setPath(_knob, circlePath(CGPointMake(k, k), k));\n"
+                      "    CAShapeLayer *in = (CAShapeLayer *)_knob.sublayers.firstObject; CGPathRef ip = circlePath(CGPointMake(k, k), k * 0.62);\n"
+                      "    in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);\n"
+                      "    [CATransaction commit];"
+                  ),
+                  "    setPath(_ring, circlePath(self.stickHome, [self stickR:0]));\n"
+                  "    CGFloat k = K_KNOB_R * u * [self edScale:E_LSTICK]; _knob.bounds = CGRectMake(0, 0, 2 * k, 2 * k);\n"
+                  "    setPath(_knob, circlePath(CGPointMake(k, k), k));\n"
+                  "    CAShapeLayer *in = (CAShapeLayer *)_knob.sublayers.firstObject; CGPathRef ip = circlePath(CGPointMake(k, k), k * 0.62);\n"
+                  "    in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);\n"
+                  "    setPath(_rRing, circlePath(self.rightStickHome, [self stickR:1]));\n"
+                  "    CGFloat rk = K_KNOB_R * u * (K_RSTICK_R / K_STICK_R) * [self edScale:E_RSTICK]; _rKnob.bounds = CGRectMake(0, 0, 2 * rk, 2 * rk);\n"
+                  "    setPath(_rKnob, circlePath(CGPointMake(rk, rk), rk));\n"
+                  "    CAShapeLayer *rin = (CAShapeLayer *)_rKnob.sublayers.firstObject; CGPathRef rip = circlePath(CGPointMake(rk, rk), rk * 0.62);\n"
+                  "    rin.frame = _rKnob.bounds; rin.path = rip; CGPathRelease(rip);\n"
+                  "    _edGuide.frame = _edHighlight.frame = self.layer.bounds;\n"
+                  "    if (_editing) {\n"
+                  "        [self edDrawGrid];\n"
+                  "        [self edLayoutBar];\n"
+                  "        [self edUpdateHighlight];\n"
+                  "    } else {\n"
+                  "        _edGrid.hidden = YES; _edGuide.hidden = YES; _edHighlight.hidden = YES;\n"
+                  "    }\n"
+                  "    [CATransaction commit];",
+                  0,
+              ),
+              (
+                  "refresh right stick & add optimized visual editor methods",
+                  re.escape(
+                      "    CGPoint h = self.stickHome, o = [self knobOffset:0];\n"
+                      "    _knob.position = CGPointMake(h.x + o.x, h.y + o.y); _knob.fillColor = (_stick[0] ? _cOn : _cIdle).CGColor;\n"
+                      "    [CATransaction commit];\n"
+                      "}"
+                  ),
+                  "    CGPoint h = self.stickHome, o = [self knobOffset:0];\n"
+                  "    _knob.position = CGPointMake(h.x + o.x, h.y + o.y); _knob.fillColor = (_stick[0] ? _cOn : _cIdle).CGColor;\n"
+                  "    CGPoint rh = self.rightStickHome, ro = [self knobOffset:1];\n"
+                  "    _rKnob.position = CGPointMake(rh.x + ro.x, rh.y + ro.y); _rKnob.fillColor = (_stick[1] ? _cOn : _cIdle).CGColor;\n"
+                  "    [CATransaction commit];\n"
+                  "}\n"
+                  "- (BOOL)edGroupVisible:(int)g {\n"
+                  "    if (g == E_LSTICK) return self.leftStickOn;\n"
+                  "    if (g == E_RSTICK) return self.rightStickOn;\n"
+                  "    if (g == E_DPAD) return self.dpadOn;\n"
+                  "    if (g == E_LS || g == E_RS) return self.stickClicksOn;\n"
+                  "    return YES;\n"
+                  "}\n"
+                  "- (CGPoint)edGroupCenter:(int)g {\n"
+                  "    switch (g) {\n"
+                  "        case E_LSTICK: return self.stickHome;\n"
+                  "        case E_RSTICK: return self.rightStickHome;\n"
+                  "        case E_DPAD: return self.dpadCenter;\n"
+                  "        case E_FACE: return self.faceCenter;\n"
+                  "        case E_ZL: return [self dropCenter:B_ZL];\n"
+                  "        case E_L: return [self dropCenter:B_L];\n"
+                  "        case E_ZR: return [self dropCenter:B_ZR];\n"
+                  "        case E_R: return [self dropCenter:B_R];\n"
+                  "        case E_LS: return [self clickCenter:B_LS];\n"
+                  "        case E_RS: return [self clickCenter:B_RS];\n"
+                  "        case E_MINUS: { CGRect r = [self pillRect:B_MINUS]; return CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)); }\n"
+                  "        case E_PLUS: { CGRect r = [self pillRect:B_PLUS]; return CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)); }\n"
+                  "        default: return CGPointZero;\n"
+                  "    }\n"
+                  "}\n"
+                  "- (CGFloat)edGroupRadius:(int)g {\n"
+                  "    switch (g) {\n"
+                  "        case E_LSTICK: return [self stickR:0];\n"
+                  "        case E_RSTICK: return [self stickR:1];\n"
+                  "        case E_DPAD: return self.dpadR;\n"
+                  "        case E_FACE: return self.faceGap + self.faceR;\n"
+                  "        case E_ZL: return [self dropR:B_ZL];\n"
+                  "        case E_L: return [self dropR:B_L];\n"
+                  "        case E_ZR: return [self dropR:B_ZR];\n"
+                  "        case E_R: return [self dropR:B_R];\n"
+                  "        case E_LS: return [self clickR:B_LS];\n"
+                  "        case E_RS: return [self clickR:B_RS];\n"
+                  "        case E_MINUS: { CGRect r = [self pillRect:B_MINUS]; return MAX(r.size.width, r.size.height) * 0.55; }\n"
+                  "        case E_PLUS: { CGRect r = [self pillRect:B_PLUS]; return MAX(r.size.width, r.size.height) * 0.55; }\n"
+                  "        default: return 24;\n"
+                  "    }\n"
+                  "}\n"
+                  "- (int)edHitGroupAt:(CGPoint)p {\n"
+                  "    int best = -1; CGFloat bestRatio = 1.0;\n"
+                  "    for (int g = 0; g < E_N; g++) {\n"
+                  "        if (![self edGroupVisible:g]) continue;\n"
+                  "        CGFloat r = MAX([self edGroupRadius:g], 28) + 16;\n"
+                  "        CGFloat d = dist(p, [self edGroupCenter:g]);\n"
+                  "        if (d <= r && (best < 0 || d / r < bestRatio)) { best = g; bestRatio = d / r; }\n"
+                  "    }\n"
+                  "    return best;\n"
+                  "}\n"
+                  "- (void)edLayoutBar {\n"
+                  "    if (!_edBar || _edBar.hidden) return;\n"
+                  "    UIEdgeInsets si = self.safeAreaInsets;\n"
+                  "    CGFloat safeW = self.bounds.size.width - si.left - si.right;\n"
+                  "    CGFloat availW = MAX(safeW - 16, 296);\n"
+                  "    CGFloat bw = MIN(availW, 456), bh = 44;\n"
+                  "    CGFloat bx = si.left + (safeW - bw) / 2;\n"
+                  "    CGFloat by = _edBarBottom ? (self.bounds.size.height - si.bottom - bh - 10) : (si.top + 10);\n"
+                  "    _edBar.frame = CGRectMake(bx, by, bw, bh);\n"
+                  "}\n"
+                  "- (void)edClearGuide {\n"
+                  "    [CATransaction begin]; [CATransaction setDisableActions:YES];\n"
+                  "    _edGuide.hidden = YES;\n"
+                  "    [CATransaction commit];\n"
+                  "}\n"
+                  "- (void)edDrawGrid {\n"
+                  "    if (!_editing || !_edSnap) { _edGrid.hidden = YES; return; }\n"
+                  "    CGRect b = self.bounds;\n"
+                  "    if (b.size.width < 32 || b.size.height < 32) { _edGrid.hidden = YES; return; }\n"
+                  "    CGMutablePathRef gp = CGPathCreateMutable();\n"
+                  "    CGFloat step = 44.0, cx = b.size.width * 0.5, cy = b.size.height * 0.5;\n"
+                  "    for (CGFloat x = cx; x < b.size.width; x += step) { CGPathMoveToPoint(gp, NULL, x, 0); CGPathAddLineToPoint(gp, NULL, x, b.size.height); }\n"
+                  "    for (CGFloat x = cx - step; x > 0; x -= step) { CGPathMoveToPoint(gp, NULL, x, 0); CGPathAddLineToPoint(gp, NULL, x, b.size.height); }\n"
+                  "    for (CGFloat y = cy; y < b.size.height; y += step) { CGPathMoveToPoint(gp, NULL, 0, y); CGPathAddLineToPoint(gp, NULL, b.size.width, y); }\n"
+                  "    for (CGFloat y = cy - step; y > 0; y -= step) { CGPathMoveToPoint(gp, NULL, 0, y); CGPathAddLineToPoint(gp, NULL, b.size.width, y); }\n"
+                  "    _edGrid.frame = self.layer.bounds; _edGrid.path = gp; _edGrid.hidden = NO; CGPathRelease(gp);\n"
+                  "}\n"
+                  "- (void)edUpdateHighlight {\n"
+                  "    if (!_editing || _edSelected < 0 || ![self edGroupVisible:_edSelected]) { _edHighlight.hidden = YES; return; }\n"
+                  "    _edHighlight.hidden = NO;\n"
+                  "    CGPathRef hp = NULL;\n"
+                  "    if (_edSelected == E_MINUS || _edSelected == E_PLUS) {\n"
+                  "        CGRect pr = CGRectInset([self pillRect:edBtnForGroup(_edSelected)], -6, -6);\n"
+                  "        hp = CGPathCreateWithRoundedRect(pr, pr.size.height / 2, pr.size.height / 2, NULL);\n"
+                  "    } else {\n"
+                  "        hp = circlePath([self edGroupCenter:_edSelected], [self edGroupRadius:_edSelected] + 6);\n"
+                  "    }\n"
+                  "    _edHighlight.path = hp; CGPathRelease(hp);\n"
+                  "}\n"
+                  "- (void)edUpdateGroupLayout:(int)g resized:(BOOL)resized {\n"
+                  "    CGFloat u = self.u;\n"
+                  "    if (g == E_LSTICK) {\n"
+                  "        CGPoint h = self.stickHome;\n"
+                  "        setPath(_ring, circlePath(h, [self stickR:0]));\n"
+                  "        if (resized) {\n"
+                  "            CGFloat k = K_KNOB_R * u * [self edScale:E_LSTICK]; _knob.bounds = CGRectMake(0, 0, 2 * k, 2 * k);\n"
+                  "            setPath(_knob, circlePath(CGPointMake(k, k), k));\n"
+                  "            CAShapeLayer *in = (CAShapeLayer *)_knob.sublayers.firstObject; CGPathRef ip = circlePath(CGPointMake(k, k), k * 0.62);\n"
+                  "            in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);\n"
+                  "        }\n"
+                  "        _knob.position = h;\n"
+                  "    } else if (g == E_RSTICK) {\n"
+                  "        CGPoint rh = self.rightStickHome;\n"
+                  "        setPath(_rRing, circlePath(rh, [self stickR:1]));\n"
+                  "        if (resized) {\n"
+                  "            CGFloat rk = K_KNOB_R * u * (K_RSTICK_R / K_STICK_R) * [self edScale:E_RSTICK]; _rKnob.bounds = CGRectMake(0, 0, 2 * rk, 2 * rk);\n"
+                  "            setPath(_rKnob, circlePath(CGPointMake(rk, rk), rk));\n"
+                  "            CAShapeLayer *rin = (CAShapeLayer *)_rKnob.sublayers.firstObject; CGPathRef rip = circlePath(CGPointMake(rk, rk), rk * 0.62);\n"
+                  "            rin.frame = _rKnob.bounds; rin.path = rip; CGPathRelease(rip);\n"
+                  "        }\n"
+                  "        _rKnob.position = rh;\n"
+                  "    } else if (g == E_DPAD) {\n"
+                  "        static const struct { int b; CGFloat angle; } arms[] = {{B_UP, 0}, {B_RIGHT, M_PI_2}, {B_DOWN, M_PI}, {B_LEFT, -M_PI_2}};\n"
+                  "        CGFloat dScale = self.dpadR / K_DPAD_R; CGPoint dc = self.dpadCenter;\n"
+                  "        for (int i = 0; i < 4; i++) setPath(_key[arms[i].b], armPath(dc, self.dpadR, K_ARM_W * dScale, K_ARM_IN * dScale, arms[i].angle, 6 * dScale));\n"
+                  "    } else if (g == E_FACE) {\n"
+                  "        CGFloat fsc = [self edScale:E_FACE], fr = self.faceR;\n"
+                  "        for (int b = B_A; b <= B_Y; b++) {\n"
+                  "            CGPoint c = [self facePos:b]; setPath(_key[b], circlePath(c, fr));\n"
+                  "            if (resized) placeLabel(_label[b], c, 20 * u * fsc); else moveLabel(_label[b], c);\n"
+                  "        }\n"
+                  "    } else {\n"
+                  "        int b = edBtnForGroup(g);\n"
+                  "        if (b >= 0) {\n"
+                  "            CGFloat bsc = [self edScale:g];\n"
+                  "            if (isDrop(b)) {\n"
+                  "                BOOL right = b == B_ZR || b == B_R; CGPoint c = [self dropCenter:b];\n"
+                  "                setPath(_key[b], dropPath(c, [self dropR:b], right ? -M_PI_4 : -3 * M_PI_4, 4 * u * bsc));\n"
+                  "                if (resized) placeLabel(_label[b], c, 16 * u * bsc); else moveLabel(_label[b], c);\n"
+                  "            } else if (isClick(b)) {\n"
+                  "                CGPoint c = [self clickCenter:b]; setPath(_key[b], circlePath(c, [self clickR:b]));\n"
+                  "                if (resized) placeLabel(_label[b], c, 13 * u * bsc); else moveLabel(_label[b], c);\n"
+                  "            } else {\n"
+                  "                CGRect rc = [self pillRect:b]; CGPoint c = CGPointMake(CGRectGetMidX(rc), CGRectGetMidY(rc));\n"
+                  "                setPath(_key[b], CGPathCreateWithRoundedRect(rc, rc.size.height / 2, rc.size.height / 2, NULL));\n"
+                  "                if (resized) placeLabel(_label[b], c, 18 * u * bsc); else moveLabel(_label[b], c);\n"
+                  "            }\n"
+                  "        }\n"
+                  "    }\n"
+                  "    [self edUpdateHighlight];\n"
+                  "}\n"
+                  "- (void)saveEditorPrefs {\n"
+                  "    if (_ignoreSaved) return;\n"
+                  "    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;\n"
+                  "    BOOL any = NO;\n"
+                  "    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:E_N];\n"
+                  "    for (int i = 0; i < E_N; i++) {\n"
+                  "        CGFloat sc = [self edScale:i];\n"
+                  "        if (_edHasPos[i] || fabs(sc - 1.0) > 0.001) any = YES;\n"
+                  "        [arr addObject:@{@\"m\": @(_edHasPos[i] ? 1 : 0), @\"x\": @(_edPos[i].x), @\"y\": @(_edPos[i].y), @\"s\": @(sc)}];\n"
+                  "    }\n"
+                  "    if (any) [d setObject:arr forKey:k_editor_key]; else [d removeObjectForKey:k_editor_key];\n"
+                  "}\n"
+                  "- (UIButton *)edMakeBtn:(NSString *)title bg:(UIColor *)bg width:(CGFloat)w action:(SEL)sel {\n"
+                  "    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];\n"
+                  "    [b setTitle:title forState:UIControlStateNormal];\n"
+                  "    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];\n"
+                  "    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];\n"
+                  "    b.backgroundColor = bg;\n"
+                  "    b.layer.cornerRadius = 10;\n"
+                  "    [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];\n"
+                  "    b.translatesAutoresizingMaskIntoConstraints = NO;\n"
+                  "    [b.heightAnchor constraintEqualToConstant:30].active = YES;\n"
+                  "    if (w > 0) [b.widthAnchor constraintEqualToConstant:w].active = YES;\n"
+                  "    return b;\n"
+                  "}\n"
+                  "- (void)edEnsureBar {\n"
+                  "    if (_edBar) return;\n"
+                  "    _edBar = [[UIView alloc] initWithFrame:CGRectZero];\n"
+                  "    _edBar.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];\n"
+                  "    _edBar.layer.cornerRadius = 16;\n"
+                  "    _edBar.layer.borderWidth = 1;\n"
+                  "    _edBar.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.24].CGColor;\n"
+                  "    _edLabel = [UILabel new];\n"
+                  "    _edLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];\n"
+                  "    _edLabel.textColor = UIColor.whiteColor;\n"
+                  "    _edLabel.adjustsFontSizeToFitWidth = YES;\n"
+                  "    _edLabel.minimumScaleFactor = 0.65;\n"
+                  "    [_edLabel setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];\n"
+                  "    [_edLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];\n"
+                  "    UIColor *g = [UIColor colorWithWhite:1 alpha:0.18];\n"
+                  "    UIButton *bMinus = [self edMakeBtn:@\"−\" bg:g width:28 action:@selector(edShrink)];\n"
+                  "    UIButton *bPlus  = [self edMakeBtn:@\"+\" bg:g width:28 action:@selector(edGrow)];\n"
+                  "    UIButton *bOne   = [self edMakeBtn:@\"↺\" bg:g width:28 action:@selector(edResetOne)];\n"
+                  "    _edSnapBtn       = [self edMakeBtn:@\"#\" bg:[UIColor colorWithRed:0.15 green:0.55 blue:0.95 alpha:0.85] width:28 action:@selector(edToggleSnap)];\n"
+                  "    UIButton *bFlip  = [self edMakeBtn:@\"↕\" bg:g width:28 action:@selector(edFlipBar)];\n"
+                  "    UIButton *bReset = [self edMakeBtn:@\"Сброс\" bg:[UIColor colorWithRed:0.75 green:0.20 blue:0.20 alpha:0.90] width:50 action:@selector(edResetAll)];\n"
+                  "    UIButton *bDone  = [self edMakeBtn:@\"Готово\" bg:[UIColor colorWithRed:0.15 green:0.55 blue:0.95 alpha:0.95] width:58 action:@selector(exitPadEditor)];\n"
+                  "    UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[_edLabel, bMinus, bPlus, bOne, _edSnapBtn, bFlip, bReset, bDone]];\n"
+                  "    st.axis = UILayoutConstraintAxisHorizontal;\n"
+                  "    st.alignment = UIStackViewAlignmentCenter;\n"
+                  "    st.spacing = 4;\n"
+                  "    st.layoutMargins = UIEdgeInsetsMake(6, 8, 6, 8);\n"
+                  "    st.layoutMarginsRelativeArrangement = YES;\n"
+                  "    st.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;\n"
+                  "    st.frame = _edBar.bounds;\n"
+                  "    [_edBar addSubview:st];\n"
+                  "    _edBar.hidden = YES;\n"
+                  "    [self addSubview:_edBar];\n"
+                  "}\n"
+                  "- (void)updateEdUI {\n"
+                  "    if (!_edLabel) return;\n"
+                  "    if (_edSelected >= 0 && _edSelected < E_N) {\n"
+                  "        int pct = (int)lrint([self edScale:_edSelected] * 100.0);\n"
+                  "        _edLabel.text = [NSString stringWithFormat:@\"%@ · %d%%\", edGroupName(_edSelected), pct];\n"
+                  "    } else {\n"
+                  "        _edLabel.text = @\"Выбери элемент\";\n"
+                  "    }\n"
+                  "    if (_edSnapBtn) {\n"
+                  "        _edSnapBtn.backgroundColor = _edSnap\n"
+                  "            ? [UIColor colorWithRed:0.15 green:0.55 blue:0.95 alpha:0.85]\n"
+                  "            : [UIColor colorWithWhite:1 alpha:0.18];\n"
+                  "    }\n"
+                  "}\n"
+                  "- (void)edAdjustScale:(CGFloat)delta {\n"
+                  "    if (_edSelected < 0 || _edSelected >= E_N) return;\n"
+                  "    CGFloat cur = [self edScale:_edSelected];\n"
+                  "    CGFloat nxt = MIN(1.8, MAX(0.5, round((cur + delta) * 20.0) / 20.0));\n"
+                  "    if (fabs(nxt - cur) < 0.001) return;\n"
+                  "    _edScale[_edSelected] = nxt;\n"
+                  "    [_touchFeedback impactOccurredWithIntensity:0.35]; [_touchFeedback prepare];\n"
+                  "    [self saveEditorPrefs]; [self updateEdUI];\n"
+                  "    [CATransaction begin]; [CATransaction setDisableActions:YES];\n"
+                  "    [self edUpdateGroupLayout:_edSelected resized:YES];\n"
+                  "    [CATransaction commit];\n"
+                  "}\n"
+                  "- (void)edShrink { [self edAdjustScale:-0.05]; }\n"
+                  "- (void)edGrow   { [self edAdjustScale:0.05]; }\n"
+                  "- (void)edResetOne {\n"
+                  "    if (_edSelected < 0 || _edSelected >= E_N) return;\n"
+                  "    _edHasPos[_edSelected] = NO; _edScale[_edSelected] = 1.0;\n"
+                  "    [_touchFeedback impactOccurredWithIntensity:0.45]; [_touchFeedback prepare];\n"
+                  "    [self saveEditorPrefs]; [self updateEdUI];\n"
+                  "    [CATransaction begin]; [CATransaction setDisableActions:YES];\n"
+                  "    [self edUpdateGroupLayout:_edSelected resized:YES];\n"
+                  "    [CATransaction commit];\n"
+                  "}\n"
+                  "- (void)edToggleSnap {\n"
+                  "    _edSnap = !_edSnap;\n"
+                  "    [_touchFeedback impactOccurredWithIntensity:0.35]; [_touchFeedback prepare];\n"
+                  "    [self updateEdUI];\n"
+                  "    [CATransaction begin]; [CATransaction setDisableActions:YES];\n"
+                  "    [self edDrawGrid]; [self edClearGuide];\n"
+                  "    [CATransaction commit];\n"
+                  "}\n"
+                  "- (void)edFlipBar { _edBarBottom = !_edBarBottom; [self edLayoutBar]; }\n"
+                  "- (void)edResetAll {\n"
+                  "    memset(_edHasPos, 0, sizeof _edHasPos);\n"
+                  "    for (int i = 0; i < E_N; i++) _edScale[i] = 1.0;\n"
+                  "    [_touchFeedback impactOccurredWithIntensity:0.6]; [_touchFeedback prepare];\n"
+                  "    [self saveEditorPrefs]; [self updateEdUI]; [self setNeedsLayout];\n"
+                  "}\n"
+                  "- (void)enterPadEditor {\n"
+                  "    if (_editing) return;\n"
+                  "    [self reset]; kbd_reset();\n"
+                  "    if (_tap) [self setTapMode:NO];\n"
+                  "    _editing = YES; _edDragTouch = nil; _edSnapX = NO; _edSnapY = NO;\n"
+                  "    if (![self edGroupVisible:_edSelected]) _edSelected = E_FACE;\n"
+                  "    [self edEnsureBar];\n"
+                  "    _menu.hidden = YES;\n"
+                  "    _edBar.hidden = NO;\n"
+                  "    [self bringSubviewToFront:_edBar];\n"
+                  "    [self updateEdUI];\n"
+                  "    [self edLayoutBar];\n"
+                  "    [CATransaction begin]; [CATransaction setDisableActions:YES];\n"
+                  "    _controls.hidden = NO;\n"
+                  "    _edGuide.frame = _edHighlight.frame = self.layer.bounds;\n"
+                  "    [self edDrawGrid];\n"
+                  "    [self edUpdateHighlight];\n"
+                  "    [CATransaction commit];\n"
+                  "}\n"
+                  "- (void)exitPadEditor {\n"
+                  "    if (!_editing) return;\n"
+                  "    _editing = NO; _edDragTouch = nil; _edSnapX = NO; _edSnapY = NO;\n"
+                  "    [self saveEditorPrefs];\n"
+                  "    _edBar.hidden = YES;\n"
+                  "    [CATransaction begin]; [CATransaction setDisableActions:YES];\n"
+                  "    _edGrid.hidden = YES; _edGuide.hidden = YES; _edHighlight.hidden = YES;\n"
+                  "    _controls.hidden = _padOff;\n"
+                  "    [CATransaction commit];\n"
+                  "    _menu.hidden = (_menuMode == DmMenuModeOff);\n"
+                  "    [self showMenu]; [self setNeedsLayout];\n"
+                  "}",
+                  0,
+              ),
+              (
+                  "updateControlsVisibility respects editing",
+                  re.escape("    _controls.hidden = hidden;"),
+                  "    _controls.hidden = hidden && !_editing;",
+                  0,
+              ),
+              (
+                  "keyboardAllowed blocks keyboard during editor",
+                  re.escape("    if (_menuIsOpen || _textEditing.anyObject != nil) return NO;"),
+                  "    if (_editing || _menuIsOpen || _textEditing.anyObject != nil) return NO;",
+                  0,
+              ),
+          ]
+
+          for name, pattern, repl, flags in patches:
+              new_src, count = re.subn(pattern, lambda _m, r=repl: r, src, count=1, flags=flags)
+              assert count == 1, f"Patch failed: {name} (matched {count})"
+              src = new_src
+              print(f"Patched OK: {name}")
+
+          p.write_text(src, encoding="utf-8")
+          PY
+          git -C nxnative diff --stat
+
+      - name: Select Xcode 27.2 & free disk space
+        run: |
+          if [ -d "/Applications/Xcode_27.2.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app
+          fi
+          ACTIVE_XCODE=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$(xcode-select -p | sed 's|/Contents/Developer||')")
+          echo "Active Xcode: $ACTIVE_XCODE"
+          xcodebuild -version
+
+          xcrun simctl delete all || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* || true
+          sudo rm -rf "$ANDROID_HOME" /usr/local/share/dotnet || true
+          for app in /Applications/Xcode*.app; do
+            REAL_APP=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$app")
+            if [ "$REAL_APP" != "$ACTIVE_XCODE" ]; then
+              sudo rm -rf "$app" || true
+            fi
+          done
+          df -h
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install nxnative deps & MetalToolchain
+        run: |
+          xcodebuild -downloadComponent MetalToolchain
+          brew install aria2 p7zip xcodegen zstd glslang
+          python3 -m pip install --upgrade pip
+          python3 -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic backports.zstd
+
+      - name: Download game & update from torrents/
+        env:
+          MAGNET_URL: ${{ inputs.magnet_url }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl"
+          FOUND=0
+
+          shopt -s nullglob
+          for tf in torrents/*.torrent *.torrent; do
+            FOUND=1
+            echo "=== Downloading torrent: $tf ==="
+            aria2c --dir="$RUNNER_TEMP/dl" \
+              --seed-time=0 \
+              --bt-stop-timeout=300 \
+              --enable-dht=true \
+              --bt-enable-lpd=false \
+              --file-allocation=none \
+              --max-overall-upload-limit=10K \
+              --summary-interval=30 \
+              "$tf"
+          done
+
+          if [ -n "$MAGNET_URL" ]; then
+            FOUND=1
+            echo "=== Downloading magnet link ==="
+            aria2c --dir="$RUNNER_TEMP/dl" \
+              --seed-time=0 \
+              --bt-stop-timeout=300 \
+              --enable-dht=true \
+              --bt-enable-lpd=false \
+              --file-allocation=none \
+              --max-overall-upload-limit=10K \
+              --summary-interval=30 \
+              "$MAGNET_URL"
+          fi
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "ERROR: Нет .torrent в папке torrents/ и не указан magnet_url"
+            exit 1
+          fi
+
+          find "$RUNNER_TEMP/dl" -type f \( -iname "*.zip" -o -iname "*.7z" -o -iname "*.rar" \) | while read -r arc; do
+            echo "=== Extracting archive: $arc ==="
+            7z x -y -o"${arc}_extracted" "$arc"
+            rm -f "$arc"
+          done
+
+          find "$RUNNER_TEMP/dl" -maxdepth 4
+          df -h
+
+      - name: Prepare Switch 2 layout for nxnative
+        run: |
+          python3 - << 'PY'
+          import os, pathlib, sys
+
+          dl = pathlib.Path(os.environ["RUNNER_TEMP"]) / "dl"
+          layout = pathlib.Path(os.environ["RUNNER_TEMP"]) / "game_layout"
+          layout.mkdir(parents=True, exist_ok=True)
+          gh_env = pathlib.Path(os.environ["GITHUB_ENV"])
+
+          def set_target(p):
+              print("GAME_TARGET ->", p)
+              with gh_env.open("a") as f:
+                  f.write(f"GAME_TARGET={p}\n")
+
+          nups = sorted(dl.rglob("*.nup"), key=lambda p: p.stat().st_size, reverse=True)
+          if len(nups) == 1:
+              set_target(nups[0])
+              sys.exit(0)
+          elif len(nups) > 1:
+              nup_dir = layout / "nups"
+              nup_dir.mkdir(exist_ok=True)
+              for n in nups:
+                  (nup_dir / n.name).symlink_to(n)
+              set_target(nup_dir)
+              sys.exit(0)
+
+          for d in [dl] + [p for p in dl.rglob("*") if p.is_dir()]:
+              if (d / "updates").is_dir() or ((d / "base").is_dir() and (d / "base" / "exefs").is_dir()):
+                  set_target(d)
+                  sys.exit(0)
+
+          dump_dirs = []
+          for p in dl.rglob("romfs"):
+              if p.is_dir() and p.parent not in dump_dirs:
+                  dump_dirs.append(p.parent)
+
+          if not dump_dirs:
+              print("ERROR: Не найдены ни .nup, ни папки с romfs/exefs.")
+              sys.exit(1)
+
+          for d in dump_dirs:
+              low = str(d).lower()
+              has_exefs = (d / "exefs").is_dir()
+              if any(k in low for k in ("040074a01bf13001", "dlc", "emerald", "aoc")) or not has_exefs:
+                  dst = layout / "dlc" / "040074a01bf13001"
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  if not dst.exists():
+                      dst.symlink_to(d)
+              elif any(k in low for k in ("458752", "upd", "update", "3.2", "320", "patch")):
+                  dst = layout / "updates" / "458752"
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  if not dst.exists():
+                      dst.symlink_to(d)
+              else:
+                  dst = layout / "base"
+                  if not dst.exists():
+                      dst.symlink_to(d)
+
+          if not (layout / "base").exists() and not (layout / "updates").exists() and len(dump_dirs) == 1:
+              set_target(dump_dirs[0])
+          else:
+              set_target(layout)
+          PY
+          find "$RUNNER_TEMP/game_layout" -maxdepth 3 -ls || true
+
+      - name: Build single full iOS IPA
+        env:
+          DM_FULL_ROMFS: "1"
+        run: |
+          cd nxnative
+          mkdir -p "$RUNNER_TEMP/out"
+          EXTRA_FLAGS=$(python3 - << 'PY'
+          import re, subprocess
+          res = subprocess.run(["python3", "scripts/build_ipa_from_nsp.py", "--help"], capture_output=True, text=True)
+          txt = (res.stdout or "") + "\n" + (res.stderr or "")
+          flags = []
+          if "--allow-other-metal" in txt:
+              flags.append("--allow-other-metal")
+          if "--full-romfs" in txt:
+              flags.append("--full-romfs")
+          else:
+              m = re.search(r"--romfs\s+\{([^}]+)\}", txt)
+              if m:
+                  choices = [c.strip() for c in m.group(1).split(",")]
+                  for pref in ("bundle", "bundled", "embed", "embedded", "inline", "inside", "full"):
+                      if pref in choices:
+                          flags.extend(["--romfs", pref])
+                          break
+          print(" ".join(flags))
+          PY
+          )
+          echo "Using flags: $EXTRA_FLAGS"
+          python3 scripts/build_ipa_from_nsp.py "$GAME_TARGET" \
+            --platform ios \
+            -o "$RUNNER_TEMP/out/DonkeyKongBananza.ipa" \
+            $EXTRA_FLAGS
+          echo "=== Files created in out/ ==="
+          ls -lh "$RUNNER_TEMP/out"
+
+      - name: Patch env.txt & ru locale in-place
+        env:
+          LANG_CODE: ${{ inputs.lang_code }}
+          EXTRA_ENV: ${{ inputs.extra_env }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifact" "$RUNNER_TEMP/patch"
+          OUT_IPA="$RUNNER_TEMP/artifact/DonkeyKongBananza_nxnative_${NX_COMMIT}_${LANG_CODE}.ipa"
+          mv "$RUNNER_TEMP/out/DonkeyKongBananza.ipa" "$OUT_IPA"
+
+          ROMFS_FILE=$(find "$RUNNER_TEMP" "$GITHUB_WORKSPACE/nxnative" \
+            -type f \( -iname "*romfs*" -o -iname "*.img" \) -size +500M 2>/dev/null \
+            | grep -iEv "/(dl|game_layout|artifact|patch)/|\.(ipa|nup|nsp|xci|zip|7z|rar)$" \
+            | head -n 1 || true)
+          if [ -n "$ROMFS_FILE" ]; then
+            echo "Found extra RomFS image, keeping in same artifact: $ROMFS_FILE"
+            mv "$ROMFS_FILE" "$RUNNER_TEMP/artifact/romfs.img"
+          fi
+          if [ -d "$RUNNER_TEMP/out/aoc" ]; then
+            mv "$RUNNER_TEMP/out/aoc" "$RUNNER_TEMP/artifact/aoc"
+          fi
+
+          rm -rf "$RUNNER_TEMP/dl" "$RUNNER_TEMP/out" "$GITHUB_WORKSPACE/nxnative"
+          df -h
+
+          APP_REL=$(python3 - "$OUT_IPA" "$RUNNER_TEMP/patch" "$LANG_CODE" << 'PY'
+          import os, plistlib, sys, zipfile
+
+          ipa_path, patch_dir, lang = sys.argv[1], sys.argv[2], sys.argv[3]
+          with zipfile.ZipFile(ipa_path, "r") as z:
+              names = z.namelist()
+              plists = [n for n in names if n.startswith("Payload/") and n.endswith(".app/Info.plist")]
+              if not plists:
+                  sys.exit("Info.plist not found in IPA")
+              plist_rel = min(plists, key=len)
+              app_rel = plist_rel[:-len("/Info.plist")]
+
+              pl = plistlib.loads(z.read(plist_rel))
+              pl["CFBundleDevelopmentRegion"] = lang
+              locs = list(pl.get("CFBundleLocalizations", []))
+              if lang not in locs:
+                  locs.insert(0, lang)
+              pl["CFBundleLocalizations"] = locs
+
+              out_plist = os.path.join(patch_dir, plist_rel)
+              os.makedirs(os.path.dirname(out_plist), exist_ok=True)
+              with open(out_plist, "wb") as f:
+                  plistlib.dump(pl, f)
+              print(app_rel)
+          PY
+          )
+
+          {
+            echo "DM_THERMAL_CAP=0"
+            echo "DM_LANG=${LANG_CODE}"
+            if [ -n "$EXTRA_ENV" ]; then
+              echo "$EXTRA_ENV" | tr ';' '\n' | sed '/^[[:space:]]*$/d'
+            fi
+          } > "$RUNNER_TEMP/patch/$APP_REL/env.txt"
+          cat "$RUNNER_TEMP/patch/$APP_REL/env.txt"
+
+          mkdir -p "$RUNNER_TEMP/patch/$APP_REL/${LANG_CODE}.lproj"
+          (cd "$RUNNER_TEMP/patch" && zip -qr -0 "$OUT_IPA" Payload)
+          rm -rf "$RUNNER_TEMP/patch"
+          ls -lh "$RUNNER_TEMP/artifact"
+
+      - name: Upload single artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dkb-nxnative-${{ env.NX_COMMIT }}-${{ inputs.lang_code }}
+          path: ${{ runner.temp }}/artifact
+          compression-level: 0
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: error
