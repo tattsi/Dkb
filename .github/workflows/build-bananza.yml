@@ -1,4 +1,4 @@
-name: Build Donkey Kong Bananza (seedds/nxnative)
+name: Build Donkey Kong Bananza (seedds/nxnative - Single Artifact)
 
 on:
   workflow_dispatch:
@@ -9,27 +9,27 @@ on:
         default: "ru"
         type: string
       extra_env:
-        description: "Доп. строки для env.txt через ; (например: DM_VSYNC_HZ=60;DM_FRAMEGEN=1)"
+        description: "Доп. строки для env.txt через ; (например: DM_VSYNC_HZ=60)"
         required: false
-        default: ""
+        default: "DM_VSYNC_HZ=60"
         type: string
       magnet_url:
         description: "Доп. magnet-ссылка (если не клал .torrent в torrents/)"
         required: false
         default: ""
         type: string
-      upload_romfs:
-        description: "Выгрузить новый RomFS.img в Release частями (выключи, если уже есть совместимый RomFS.img v458752)"
+      retention_days:
+        description: "Сколько дней хранить артефакт (1-90)"
         required: false
-        default: true
-        type: boolean
+        default: "3"
+        type: string
 
 jobs:
   build:
     runs-on: xcode-27
     timeout-minutes: 180
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Checkout repo (with torrents/)
@@ -44,7 +44,6 @@ jobs:
           echo "Active Xcode: $ACTIVE_XCODE"
           xcodebuild -version
 
-          # Чистим раннер перед скачиванием и компиляцией шейдеров
           xcrun simctl delete all || true
           sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* || true
           sudo rm -rf "$ANDROID_HOME" /usr/local/share/dotnet || true
@@ -109,7 +108,6 @@ jobs:
             exit 1
           fi
 
-          # Если раздача внутри архива — распаковываем и сразу удаляем архив
           find "$RUNNER_TEMP/dl" -type f \( -iname "*.zip" -o -iname "*.7z" -o -iname "*.rar" \) | while read -r arc; do
             echo "=== Extracting archive: $arc ==="
             7z x -y -o"${arc}_extracted" "$arc"
@@ -134,7 +132,6 @@ jobs:
               with gh_env.open("a") as f:
                   f.write(f"GAME_TARGET={p}\n")
 
-          # 1. Один или несколько .nup
           nups = sorted(dl.rglob("*.nup"), key=lambda p: p.stat().st_size, reverse=True)
           if len(nups) == 1:
               set_target(nups[0])
@@ -147,13 +144,11 @@ jobs:
               set_target(nup_dir)
               sys.exit(0)
 
-          # 2. Уже готовая раскладка base/ + updates/
           for d in [dl] + [p for p in dl.rglob("*") if p.is_dir()]:
               if (d / "updates").is_dir() or ((d / "base").is_dir() and (d / "base" / "exefs").is_dir()):
                   set_target(d)
                   sys.exit(0)
 
-          # 3. Разложенные папки дампа (exefs/romfs) -> собираем симлинками
           dump_dirs = []
           for p in dl.rglob("romfs"):
               if p.is_dir() and p.parent not in dump_dirs:
@@ -195,92 +190,113 @@ jobs:
           echo "NX_COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           git log -1 --oneline
 
-      - name: Build unsigned iOS IPA (--romfs separate)
+      - name: Build single full iOS IPA
+        env:
+          DM_FULL_ROMFS: "1"
         run: |
           cd nxnative
           mkdir -p "$RUNNER_TEMP/out"
-          EXTRA_FLAGS=""
-          if python3 scripts/build_ipa_from_nsp.py --help 2>&1 | grep -q -- "--allow-other-metal"; then
-            EXTRA_FLAGS="--allow-other-metal"
-          fi
+          EXTRA_FLAGS=$(python3 - << 'PY'
+          import re, subprocess
+          res = subprocess.run(["python3", "scripts/build_ipa_from_nsp.py", "--help"], capture_output=True, text=True)
+          txt = (res.stdout or "") + "\n" + (res.stderr or "")
+          flags = []
+          if "--allow-other-metal" in txt:
+              flags.append("--allow-other-metal")
+          if "--full-romfs" in txt:
+              flags.append("--full-romfs")
+          else:
+              m = re.search(r"--romfs\s+\{([^}]+)\}", txt)
+              if m:
+                  choices = [c.strip() for c in m.group(1).split(",")]
+                  for pref in ("bundle", "bundled", "embed", "embedded", "inline", "inside", "full"):
+                      if pref in choices:
+                          flags.extend(["--romfs", pref])
+                          break
+          print(" ".join(flags))
+          PY
+          )
+          echo "Using flags: $EXTRA_FLAGS"
           python3 scripts/build_ipa_from_nsp.py "$GAME_TARGET" \
             --platform ios \
-            --romfs separate \
             -o "$RUNNER_TEMP/out/DonkeyKongBananza.ipa" \
             $EXTRA_FLAGS
+          echo "=== Files created in out/ ==="
           ls -lh "$RUNNER_TEMP/out"
 
-      - name: Inject env.txt, ru locale & package release
+      - name: Patch env.txt & ru locale in-place
         env:
           LANG_CODE: ${{ inputs.lang_code }}
           EXTRA_ENV: ${{ inputs.extra_env }}
-          UPLOAD_ROMFS: ${{ inputs.upload_romfs }}
         run: |
-          mkdir -p "$RUNNER_TEMP/repack" "$RUNNER_TEMP/release"
-          unzip -q "$RUNNER_TEMP/out/DonkeyKongBananza.ipa" -d "$RUNNER_TEMP/repack"
-          rm -f "$RUNNER_TEMP/out/DonkeyKongBananza.ipa"
+          mkdir -p "$RUNNER_TEMP/artifact" "$RUNNER_TEMP/patch"
+          OUT_IPA="$RUNNER_TEMP/artifact/DonkeyKongBananza_nxnative_${NX_COMMIT}_${LANG_CODE}.ipa"
+          mv "$RUNNER_TEMP/out/DonkeyKongBananza.ipa" "$OUT_IPA"
 
-          APP_DIR=$(find "$RUNNER_TEMP/repack/Payload" -maxdepth 1 -name "*.app" | head -n 1)
+          # Если сборщик всё-таки выложил romfs.img или aoc рядом — кладём в тот же артефакт
+          ROMFS_FILE=$(find "$RUNNER_TEMP/out" "$RUNNER_TEMP" "$GITHUB_WORKSPACE/nxnative" \
+            -type f \( -iname "*romfs*" -o -iname "*.img" \) -size +500M 2>/dev/null \
+            | grep -iEv "/(dl|game_layout|artifact|patch)/|\.(ipa|nup|nsp|xci|zip|7z|rar)$" \
+            | head -n 1 || true)
+          if [ -n "$ROMFS_FILE" ]; then
+            echo "Found extra RomFS image, keeping in same artifact: $ROMFS_FILE"
+            mv "$ROMFS_FILE" "$RUNNER_TEMP/artifact/romfs.img"
+          fi
+          if [ -d "$RUNNER_TEMP/out/aoc" ]; then
+            mv "$RUNNER_TEMP/out/aoc" "$RUNNER_TEMP/artifact/aoc"
+          fi
 
-          # Записываем env.txt + локаль iOS
+          # Освобождаем максимум диска перед обновлением IPA
+          rm -rf "$RUNNER_TEMP/dl" "$RUNNER_TEMP/out" "$GITHUB_WORKSPACE/nxnative"
+          df -h
+
+          # Точечно патчим Info.plist, env.txt и ru.lproj внутри IPA без полной распаковки
+          APP_REL=$(python3 - "$OUT_IPA" "$RUNNER_TEMP/patch" "$LANG_CODE" << 'PY'
+          import os, plistlib, sys, zipfile
+
+          ipa_path, patch_dir, lang = sys.argv[1], sys.argv[2], sys.argv[3]
+          with zipfile.ZipFile(ipa_path, "r") as z:
+              names = z.namelist()
+              plists = [n for n in names if n.startswith("Payload/") and n.endswith(".app/Info.plist")]
+              if not plists:
+                  sys.exit("Info.plist not found in IPA")
+              plist_rel = min(plists, key=len)
+              app_rel = plist_rel[:-len("/Info.plist")]
+
+              pl = plistlib.loads(z.read(plist_rel))
+              pl["CFBundleDevelopmentRegion"] = lang
+              locs = list(pl.get("CFBundleLocalizations", []))
+              if lang not in locs:
+                  locs.insert(0, lang)
+              pl["CFBundleLocalizations"] = locs
+
+              out_plist = os.path.join(patch_dir, plist_rel)
+              os.makedirs(os.path.dirname(out_plist), exist_ok=True)
+              with open(out_plist, "wb") as f:
+                  plistlib.dump(pl, f)
+              print(app_rel)
+          PY
+          )
+
           {
             echo "DM_THERMAL_CAP=0"
             echo "DM_LANG=${LANG_CODE}"
             if [ -n "$EXTRA_ENV" ]; then
               echo "$EXTRA_ENV" | tr ';' '\n' | sed '/^[[:space:]]*$/d'
             fi
-          } > "$APP_DIR/env.txt"
-          cat "$APP_DIR/env.txt"
+          } > "$RUNNER_TEMP/patch/$APP_REL/env.txt"
+          cat "$RUNNER_TEMP/patch/$APP_REL/env.txt"
 
-          mkdir -p "$APP_DIR/${LANG_CODE}.lproj"
-          python3 - "$APP_DIR/Info.plist" "$LANG_CODE" << 'PY'
-          import plistlib, sys
-          p, lang = sys.argv[1], sys.argv[2]
-          with open(p, "rb") as f:
-              pl = plistlib.load(f)
-          pl["CFBundleDevelopmentRegion"] = lang
-          locs = list(pl.get("CFBundleLocalizations", []))
-          if lang not in locs:
-              locs.insert(0, lang)
-          pl["CFBundleLocalizations"] = locs
-          with open(p, "wb") as f:
-              plistlib.dump(pl, f)
-          PY
+          mkdir -p "$RUNNER_TEMP/patch/$APP_REL/${LANG_CODE}.lproj"
+          (cd "$RUNNER_TEMP/patch" && zip -qr "$OUT_IPA" Payload)
+          rm -rf "$RUNNER_TEMP/patch"
+          ls -lh "$RUNNER_TEMP/artifact"
 
-          # Перепаковываем лёгкий IPA (без RomFS внутри)
-          cd "$RUNNER_TEMP/repack"
-          OUT_IPA="$RUNNER_TEMP/release/DonkeyKongBananza_nxnative_${NX_COMMIT}_${LANG_CODE}.ipa"
-          zip -qry -0 "$OUT_IPA" Payload
-          rm -rf "$RUNNER_TEMP/repack"
-
-          # Если нужен RomFS.img — ищем его рядом с IPA или в рабочей папке и режем по 1.9 ГБ
-          if [ "$UPLOAD_ROMFS" = "true" ]; then
-            ROMFS_FILE=$(find "$RUNNER_TEMP/out" "$GAME_TARGET" "$GITHUB_WORKSPACE/nxnative" -maxdepth 4 -iname "romfs.img" -type f 2>/dev/null | head -n 1 || true)
-            if [ -n "$ROMFS_FILE" ]; then
-              echo "Found RomFS image: $ROMFS_FILE"
-              mv "$ROMFS_FILE" "$RUNNER_TEMP/release/RomFS.img"
-            else
-              echo "WARNING: Отдельный RomFS.img не найден (проверь логи build_ipa_from_nsp.py)"
-            fi
-          fi
-
-          # Освобождаем место перед нарезкой под лимит GitHub Releases (2 ГБ/файл)
-          rm -rf "$RUNNER_TEMP/dl"
-
-          for f in "$RUNNER_TEMP/release"/*; do
-            SIZE=$(stat -f%z "$f")
-            if [ "$SIZE" -gt 1990000000 ]; then
-              split -b 1900m "$f" "${f}.part_"
-              rm -f "$f"
-            fi
-          done
-          ls -lh "$RUNNER_TEMP/release"
-
-      - name: Publish to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="dkb-nxnative-${NX_COMMIT}-$(date +%Y%m%d-%H%M)"
-          gh release create "$TAG" "$RUNNER_TEMP/release"/* \
-            --title "DK Bananza iOS (nxnative ${NX_COMMIT}, ${LANG_CODE})" \
-            --notes "Built from seedds/nxnative@${NX_COMMIT} (--romfs separate), DM_LANG=${{ inputs.lang_code }}, DM_THERMAL_CAP=0."
+      - name: Upload single artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dkb-nxnative-${{ env.NX_COMMIT }}-${{ inputs.lang_code }}
+          path: ${{ runner.temp }}/artifact
+          compression-level: 0
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: error
